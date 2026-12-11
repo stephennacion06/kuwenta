@@ -45,10 +45,6 @@ export const sheetsApi = {
   batchGet: (id, ranges, { render = 'UNFORMATTED_VALUE', dates = 'SERIAL_NUMBER' } = {}) => request('GET', `/${id}/values:batchGet`, {
     query: { ranges, valueRenderOption: render, dateTimeRenderOption: dates, majorDimension: 'ROWS' },
   }),
-  append: (id, range, values, input = 'RAW') => request('POST', `/${id}/values/${enc(range)}:append`, {
-    query: { valueInputOption: input, insertDataOption: 'INSERT_ROWS' },
-    body: { majorDimension: 'ROWS', values },
-  }),
   update: (id, range, values, input = 'RAW') => request('PUT', `/${id}/values/${enc(range)}`, {
     query: { valueInputOption: input },
     body: { majorDimension: 'ROWS', values },

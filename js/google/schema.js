@@ -59,6 +59,36 @@ const grid = (sheetId, r0, r1, c0, c1) => {
 };
 const CURRENCY = '"₱"#,##0.00;"-₱"#,##0.00;"-"';
 
+// Per-row number formats and dropdowns of the Transactions and Rules tabs, for rows r0..r1
+// (0-based, r1 exclusive; null = to the end). Used when the tabs are made and when they grow.
+const CATS_REF = `=${q(TABS.cats)}!$A$2:$A`;
+const ACCOUNTS_REF = `=${q(TABS.settings)}!$A$${ACCOUNTS_HEADER_ROW + 1}:$A`;
+const numberFmt = (id, r0, r1, c, type, pattern) => ({ repeatCell: { range: grid(id, r0, r1, c, c + 1), cell: { userEnteredFormat: { numberFormat: { type, pattern } } }, fields: 'userEnteredFormat.numberFormat' } });
+const listCheck = (id, r0, r1, c, values) => ({ setDataValidation: { range: grid(id, r0, r1, c, c + 1), rule: { condition: { type: 'ONE_OF_LIST', values: values.map((v) => ({ userEnteredValue: v })) }, strict: true, showCustomUi: true } } });
+const rangeCheck = (id, r0, r1, c, ref) => ({ setDataValidation: { range: grid(id, r0, r1, c, c + 1), rule: { condition: { type: 'ONE_OF_RANGE', values: [{ userEnteredValue: ref }] }, strict: false, showCustomUi: true } } });
+
+export function txRowFormats(id, r0, r1 = null) {
+  return [
+    numberFmt(id, r0, r1, 0, 'DATE', 'yyyy-mm-dd'),
+    numberFmt(id, r0, r1, 3, 'CURRENCY', CURRENCY),
+    numberFmt(id, r0, r1, 14, 'CURRENCY', CURRENCY),
+    listCheck(id, r0, r1, 4, ['Out', 'In']),
+    rangeCheck(id, r0, r1, 5, CATS_REF),
+    rangeCheck(id, r0, r1, 1, ACCOUNTS_REF),
+  ];
+}
+
+export function ruleRowFormats(id, r0, r1 = null) {
+  return [
+    listCheck(id, r0, r1, 1, ['contains', 'starts with', 'exact', 'regex']),
+    listCheck(id, r0, r1, 3, ['Out', 'In']),
+    rangeCheck(id, r0, r1, 2, ACCOUNTS_REF),
+    rangeCheck(id, r0, r1, 4, CATS_REF),
+    { setDataValidation: { range: grid(id, r0, r1, 6, 7), rule: { condition: { type: 'BOOLEAN' } } } },
+    numberFmt(id, r0, r1, 7, 'DATE', 'yyyy-mm-dd'),
+  ];
+}
+
 // ---------------------------------------------------------------------------------------
 export function buildLayout({ plan, categories, accounts, rules, cutoff, current }) {
   const T = q(TABS.tx);
@@ -211,15 +241,10 @@ export function buildLayout({ plan, categories, accounts, rules, cutoff, current
     const tx = sheetId[TABS.tx];
     if (created.has(TABS.tx)) {
       header(tx, 0, 0, 16);
-      number(tx, 1, null, 0, 1, 'DATE', 'yyyy-mm-dd');
-      number(tx, 1, null, 3, 4, 'CURRENCY', CURRENCY);
-      number(tx, 1, null, 14, 15, 'CURRENCY', CURRENCY);
+      req.push(...txRowFormats(tx, 1));
       width(tx, 0, 1, 96); width(tx, 1, 2, 120); width(tx, 2, 3, 320); width(tx, 3, 4, 110); width(tx, 4, 5, 56);
       width(tx, 5, 6, 190); width(tx, 6, 7, 180); width(tx, 7, 9, 120); width(tx, 10, 12, 150); width(tx, 12, 13, 130);
       hide(tx, 9, 10); // ID
-      listRule(tx, 1, 4, 5, ['Out', 'In']);
-      rangeRule(tx, 1, null, 5, 6, `=${C}!$A$2:$A`);
-      rangeRule(tx, 1, null, 1, 2, `=${S}!$A$${ACCOUNTS_HEADER_ROW + 1}:$A`);
       req.push({ addConditionalFormatRule: { index: 0, rule: { ranges: [grid(tx, 1, null, 0, 12)], booleanRule: { condition: { type: 'CUSTOM_FORMULA', values: [{ userEnteredValue: '=AND($A2<>"",$F2="")' }] }, format: { backgroundColorStyle: { rgbColor: rgb('#fff4d6') } } } } } });
       req.push({ addProtectedRange: { protectedRange: { range: grid(tx, null, null, 12, 16), description: 'Kuwenta formulas (Pay Period, Kind, Budget Amount, Account Type)', warningOnly: true } } });
     }
@@ -233,12 +258,7 @@ export function buildLayout({ plan, categories, accounts, rules, cutoff, current
     if (created.has(TABS.rules)) {
       header(rl, 0, 0, 9);
       width(rl, 0, 1, 220); width(rl, 1, 2, 110); width(rl, 2, 3, 140); width(rl, 3, 4, 70); width(rl, 4, 5, 190); width(rl, 5, 6, 160); width(rl, 7, 8, 100); width(rl, 8, 9, 200);
-      listRule(rl, 1, 1, 2, ['contains', 'starts with', 'exact', 'regex']);
-      listRule(rl, 1, 3, 4, ['Out', 'In']);
-      rangeRule(rl, 1, null, 2, 3, `=${S}!$A$${ACCOUNTS_HEADER_ROW + 1}:$A`);
-      rangeRule(rl, 1, null, 4, 5, `=${C}!$A$2:$A`);
-      req.push({ setDataValidation: { range: grid(rl, 1, null, 6, 7), rule: { condition: { type: 'BOOLEAN' } } } });
-      number(rl, 1, null, 7, 8, 'DATE', 'yyyy-mm-dd');
+      req.push(...ruleRowFormats(rl, 1));
     }
     const act = sheetId[actualsTab];
     if (created.has(actualsTab)) {

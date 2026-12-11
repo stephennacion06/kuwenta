@@ -8,7 +8,8 @@ import { categoriesFromHeaders } from '../js/categories.js';
 import { extractPdf, PasswordNeeded } from '../js/import/pdf-text.js';
 import { parseDoc, parseText } from '../js/import/index.js';
 import { detectPlan, buildLayout } from '../js/google/schema.js';
-import { parsePlanValues } from '../js/google/store.js';
+import { parsePlanValues, GoogleStore } from '../js/google/store.js';
+import { sheetsApi } from '../js/google/sheets-api.js';
 
 const logEl = document.getElementById('log');
 let passed = 0, failed = 0;
@@ -195,8 +196,49 @@ async function samples() {
   eq(pairs.map((p) => [p.payer.date, p.card.date, p.card.account, p.payer.category]), [['2026-11-12', '2026-11-13', 'BDO Card', 'BDO Card Pay']], 'GCash → BDO payment matched; a month-apart Metrobank payment is not');
 }
 
+// Saving to the sheet, against a stand-in for the Sheets API (nothing leaves the page).
+async function saving() {
+  section('saving to the sheet');
+  const real = { ...sheetsApi };
+  const calls = [];
+  const fake = ({ rows, rowCount }) => Object.assign(sheetsApi, {
+    batchGet: async (id, ranges) => { calls.push(['get', ranges[0]]); return { valueRanges: [{ values: rows }] }; },
+    meta: async () => ({ properties: { title: 'Test' }, sheets: [{ properties: { sheetId: 7, title: 'Transactions', gridProperties: { rowCount, columnCount: 16 } } }] }),
+    batchUpdate: async (id, requests) => { calls.push(['grow', requests]); return {}; },
+    update: async (id, range, values) => { calls.push(['put', range, values.length]); return {}; },
+  });
+  const txn = (n) => ({ date: '2026-12-01', account: 'GCash', description: `T${n}`, amount: 10, flow: 'Out', id: `id${n}` });
+  try {
+    // Rows 2–3 used, row 4 cleared, row 5 used: new rows go to 6, never into the gap.
+    fake({ rows: [['a'], ['b'], [], ['c']], rowCount: 3000 });
+    const store = new GoogleStore('test');
+    const two = [txn(1), txn(2)];
+    await store.appendTransactions(two);
+    const put = calls.find((c) => c[0] === 'put');
+    ok(put && /!A6:L7$/.test(put[1]) && !calls.some((c) => c[0] === 'grow'), 'writes below the last used row, skipping gaps', JSON.stringify(calls));
+    eq(two.map((t) => t.row), [6, 7], 'remembers the rows it wrote');
+
+    // An empty tab starts at row 2; a full one grows first, with dates and pesos formatted.
+    calls.length = 0;
+    fake({ rows: undefined, rowCount: 3000 });
+    await new GoogleStore('test').appendTransactions([txn(3)]);
+    ok(/!A2:L2$/.test(calls.find((c) => c[0] === 'put')?.[1] || ''), 'first transaction goes to row 2');
+    calls.length = 0;
+    fake({ rows: [['a'], ['b'], ['c'], ['d']], rowCount: 5 });
+    await new GoogleStore('test').appendTransactions([txn(4), txn(5), txn(6)]);
+    const grow = calls.find((c) => c[0] === 'grow')?.[1] || [];
+    const dateFmt = grow.find((r) => r.repeatCell?.cell.userEnteredFormat.numberFormat.type === 'DATE')?.repeatCell.range;
+    ok(grow[0]?.appendDimension?.length === 1003 && dateFmt?.startRowIndex === 5 && dateFmt?.endRowIndex === 1008, 'adds rows when the tab is full and formats them', JSON.stringify(grow.slice(0, 2)));
+    ok(calls.findIndex((c) => c[0] === 'grow') < calls.findIndex((c) => c[0] === 'put') && /!A6:L8$/.test(calls.find((c) => c[0] === 'put')?.[1] || ''), 'grows before writing');
+  } finally {
+    Object.assign(sheetsApi, real);
+  }
+}
+
 samples()
   .catch((e) => ok(false, 'sample statements', e.message))
+  .then(() => saving())
+  .catch((e) => ok(false, 'saving to the sheet', e.message))
   .finally(() => {
     const s = document.getElementById('summary');
     s.textContent = `${passed} passed, ${failed} failed`;

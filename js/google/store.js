@@ -1,6 +1,6 @@
 // Reads and writes your spreadsheet through the Sheets API. Data never goes anywhere else.
 import { sheetsApi } from './sheets-api.js';
-import { TABS, ACCOUNTS_HEADER_ROW, APP_TABS, detectPlan, buildLayout } from './schema.js';
+import { TABS, ACCOUNTS_HEADER_ROW, APP_TABS, detectPlan, buildLayout, txRowFormats, ruleRowFormats } from './schema.js';
 import { KINDS } from '../categories.js';
 import { parsePeriodLabel } from '../periods.js';
 import { parseDateAt } from '../import/common.js';
@@ -211,12 +211,30 @@ export class GoogleStore {
       serialFromISO(t.date), t.account, t.description, t.amount, t.flow, t.category || '', t.note || '',
       t.ref || '', t.matchId || '', t.id, t.source || '', t.by || '',
     ]);
-    const res = await sheetsApi.append(this.id, `${q(TABS.tx)}!A:L`, values, 'RAW');
-    const m = /!\$?[A-Z]+\$?(\d+)/.exec(res.updates?.updatedRange || '');
-    if (m) {
-      const start = Number(m[1]);
-      txns.forEach((t, i) => { t.row = start + i; this.rowById.set(t.id, t.row); });
+    const start = await this.writeBelow(TABS.tx, 'L', values, txRowFormats);
+    txns.forEach((t, i) => { t.row = start + i; this.rowById.set(t.id, t.row); });
+  }
+
+  // Writes rows just below the last used row of a tab (columns A..lastCol) and returns the first
+  // row number, growing the tab first when needed. Not values.append: its "table" search can stop
+  // at a cleared row, and the rows it inserts may copy the header's look instead of the date and
+  // peso formats of the rows below it.
+  async writeBelow(tab, lastCol, values, rowFormats) {
+    const res = await sheetsApi.batchGet(this.id, [`${q(tab)}!A2:${lastCol}`]);
+    const start = 2 + (res.valueRanges[0].values || []).length; // empty rows at the end are not returned
+    const end = start + values.length - 1;
+    const props = (await this.fetchMeta()).sheets.find((s) => s.properties.title === tab)?.properties;
+    if (!props) throw new Error(`The “${tab}” tab is missing from the sheet.`);
+    const have = props.gridProperties.rowCount;
+    if (end > have) {
+      const add = end - have + 1000;
+      await sheetsApi.batchUpdate(this.id, [
+        { appendDimension: { sheetId: props.sheetId, dimension: 'ROWS', length: add } },
+        ...rowFormats(props.sheetId, have, have + add),
+      ]);
     }
+    await sheetsApi.update(this.id, `${q(tab)}!A${start}:${lastCol}${end}`, values, 'RAW');
+    return start;
   }
 
   async refreshRowIndex() {
@@ -249,7 +267,7 @@ export class GoogleStore {
 
   async appendRules(rules) {
     if (!rules.length) return;
-    await sheetsApi.append(this.id, `${q(TABS.rules)}!A:I`, rules.map(GoogleStore.ruleRow), 'RAW');
+    await this.writeBelow(TABS.rules, 'I', rules.map(GoogleStore.ruleRow), ruleRowFormats);
   }
 
   async replaceRules(rules) {
