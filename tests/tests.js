@@ -7,7 +7,7 @@ import { effect } from '../js/budget.js';
 import { categoriesFromHeaders } from '../js/categories.js';
 import { extractPdf, PasswordNeeded } from '../js/import/pdf-text.js';
 import { parseDoc, parseText } from '../js/import/index.js';
-import { detectPlan } from '../js/google/schema.js';
+import { detectPlan, buildLayout } from '../js/google/schema.js';
 import { parsePlanValues } from '../js/google/store.js';
 
 const logEl = document.getElementById('log');
@@ -101,6 +101,18 @@ section('plan detection');
   const cats = categoriesFromHeaders(plan.headers);
   const parsed = parsePlanValues(rows.slice(2), 3, cats);
   eq([parsed.periods.length, parsed.byPeriod.get("Nov 1st Half '26").get('Groceries'), parsed.byPeriod.get("Nov 2nd Half '26").get('Groceries')], [2, 8000, 0], 'reads plan values ("-" is zero)');
+}
+{
+  // A header with a trailing space ("💳 Groceries ") must still be found by the sheet formulas.
+  const rows = [['📅 Pay Period', '💰 Salary / Income', '💳 Groceries '], ["Nov 1st Half '26", '1', '2'], ["Nov 2nd Half '26", '1', '2']];
+  const plan = detectPlan('Plan', rows);
+  const cats = categoriesFromHeaders(plan.headers);
+  eq(cats.find((c) => c.name === 'Groceries')?.planHeader, '💳 Groceries', 'stores the trimmed plan header');
+  const L = buildLayout({ plan, categories: cats, accounts: [], rules: [], cutoff: 15, current: "Nov 1st Half '26" });
+  const pva = L.pvaValues.values;
+  const planFormula = pva[12][1];
+  ok(/MATCH\(TRIM\(IFERROR\(VLOOKUP/.test(planFormula) && /ARRAYFORMULA\(TRIM\('Plan'!\$A\$1:\$C\$1\)\)/.test(planFormula), 'plan formulas trim headers on both sides', planFormula);
+  ok(pva[6][1].includes('MATCH(TRIM("💰 Salary / Income"),ARRAYFORMULA(TRIM(') && pva[6][2].includes(',TRIM($B$4))'), 'income plan and actual match the period with TRIM', pva[6][1]);
 }
 
 section('pasted text');

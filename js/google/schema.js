@@ -141,8 +141,12 @@ export function buildLayout({ plan, categories, accounts, rules, cutoff, current
   const aBody = `${A}!$A$9:$${lastActualCol}$${lastPeriodRow}`;
   const aPeriods = `${A}!$A$9:$A$${lastPeriodRow}`;
   const aHeaders = `${A}!$A$8:$${lastActualCol}$8`;
-  const SEL = '$B$4';
-  const planCell = (headerExpr) => `IFERROR(N(INDEX(${pBody},MATCH(${SEL},${pPeriods},0),MATCH(${headerExpr},${pHeaders},0))),0)`;
+  // Plan labels and headers are matched with TRIM on both sides, so stray or doubled spaces
+  // in the plan tab ("💵 Wedding ") still line up with the names Kuwenta stores.
+  const SEL = 'TRIM($B$4)';
+  const pPeriodsT = `ARRAYFORMULA(TRIM(${pPeriods}))`;
+  const pHeadersT = `ARRAYFORMULA(TRIM(${pHeaders}))`;
+  const planCell = (headerExpr) => `IFERROR(N(INDEX(${pBody},MATCH(${SEL},${pPeriodsT},0),MATCH(TRIM(${headerExpr}),${pHeadersT},0))),0)`;
   const incomeHeaders = categories.filter((c) => c.kind === 'Income' && c.planHeader).map((c) => planCell(str(c.planHeader)));
   const firstCatRow = 13;
   const lastCatRow = firstCatRow + spendCats.length + 14; // room for categories you add later
@@ -171,7 +175,7 @@ export function buildLayout({ plan, categories, accounts, rules, cutoff, current
       `=IF(OR(${a}="",B${r}=0),,C${r}/B${r})`,
       `=IF(${a}="",,IF(AND(B${r}=0,C${r}=0),"—",IF(B${r}=0,"⚠️ Unplanned",IF(C${r}>B${r},"🔴 Over",IF(C${r}>=0.9*B${r},"🟡 Near limit","🟢 OK")))))`,
       '',
-      `=IF(${a}="",,IFERROR(LET(hd,${hdr},ri,MATCH(${SEL},${pPeriods},0),ci,MATCH(hd,${pHeaders},0),SUM(INDEX(${pBody},1,ci):INDEX(${pBody},ri,ci))),0))`,
+      `=IF(${a}="",,IFERROR(LET(hd,${hdr},ri,MATCH(${SEL},${pPeriodsT},0),ci,MATCH(TRIM(hd),${pHeadersT},0),SUM(INDEX(${pBody},1,ci):INDEX(${pBody},ri,ci))),0))`,
       `=IF(${a}="",,IFERROR(LET(ri,MATCH(${SEL},${aPeriods},0),ci,MATCH(${a},${aHeaders},0),SUM(INDEX(${aBody},1,ci):INDEX(${aBody},ri,ci))),0))`,
       `=IF(${a}="",,H${r}-I${r})`,
       `=IF(${a}="",,IFERROR(VLOOKUP(${a},${C}!$A$2:$B,2,FALSE),""))`,
