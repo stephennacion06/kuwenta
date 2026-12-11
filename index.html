@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: https://*.googleusercontent.com; connect-src 'self' https://sheets.googleapis.com https://accounts.google.com/gsi/ https://cdn.jsdelivr.net; frame-src https://accounts.google.com/gsi/; worker-src 'self' blob: https://cdn.jsdelivr.net; base-uri 'self'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Kuwenta · statements to your budget sheet</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23257de0'/%3E%3Cpath d='M18 44V20h6v9l10-9h8L31 30l12 14h-8l-9-11-2 2v9z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/app.css">
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#view">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#/dashboard" aria-label="Kuwenta home">
+      <span class="logo" aria-hidden="true">K</span><span>Kuwenta</span>
+    </a>
+    <nav id="nav" aria-label="Main">
+      <a href="#/dashboard" data-route="dashboard">Dashboard</a>
+      <a href="#/import" data-route="import" data-write>Import</a>
+      <a href="#/categorize" data-route="categorize" data-write>Categorize <span class="badge" id="todo-badge" hidden></span></a>
+      <a href="#/transactions" data-route="transactions">Transactions</a>
+      <a href="#/rules" data-route="rules">Rules</a>
+      <a href="#/settings" data-route="settings">Settings</a>
+    </nav>
+    <div class="topbar-right">
+      <span id="save-status" class="save-status" aria-live="polite"></span>
+      <span id="mode-pill" class="pill"></span>
+    </div>
+  </header>
+  <div id="banner"></div>
+  <main id="view" tabindex="-1"></main>
+  <div id="toasts" aria-live="polite"></div>
+  <noscript><p class="noscript">Kuwenta needs JavaScript.</p></noscript>
+</body>
+</html>

@@ -1,0 +1,259 @@
+// Reads and writes your spreadsheet through the Sheets API. Data never goes anywhere else.
+import { sheetsApi } from './sheets-api.js';
+import { TABS, ACCOUNTS_HEADER_ROW, APP_TABS, detectPlan, buildLayout } from './schema.js';
+import { KINDS } from '../categories.js';
+import { parsePeriodLabel } from '../periods.js';
+import { parseDateAt } from '../import/common.js';
+import { colLetter, quoteSheet as q, isoFromSerial, serialFromISO, isoFromParts, toNumber } from '../util.js';
+
+const text = (v) => (v == null ? '' : String(v).trim());
+
+function looseDate(v) {
+  if (typeof v === 'number' && v > 20000) return isoFromSerial(v);
+  const s = text(v);
+  if (!s) return null;
+  const d = parseDateAt(s);
+  return d && d.y ? isoFromParts(d.y, d.m, d.d) : null;
+}
+
+function rowToTxn(r, row) {
+  const date = looseDate(r[0]);
+  const amountRaw = toNumber(r[3], NaN);
+  if (!date || !Number.isFinite(amountRaw)) return null;
+  const flowText = text(r[4]).toLowerCase();
+  const flow = flowText.startsWith('in') ? 'In' : 'Out';
+  return {
+    row,
+    date,
+    account: text(r[1]),
+    description: text(r[2]),
+    amount: Math.abs(amountRaw),
+    flow,
+    category: text(r[5]),
+    note: text(r[6]),
+    ref: text(r[7]),
+    matchId: text(r[8]),
+    id: text(r[9]) || `R${row}`,
+    source: text(r[10]),
+    by: text(r[11]),
+  };
+}
+
+export function parsePlanValues(values, headerRow, categories) {
+  const header = (values[0] || []).map(text);
+  const colOf = new Map(header.map((hd, j) => [hd, j]));
+  const periods = [];
+  const byPeriod = new Map();
+  for (let i = 1; i < values.length; i++) {
+    const label = text(values[i]?.[0]);
+    if (!parsePeriodLabel(label)) {
+      if (periods.length && label) break;
+      continue;
+    }
+    periods.push(label);
+    const m = new Map();
+    for (const c of categories) {
+      if (!c.planHeader) continue;
+      const j = colOf.get(c.planHeader.trim());
+      if (j == null) continue;
+      m.set(c.name, toNumber(values[i][j], 0));
+    }
+    byPeriod.set(label, m);
+  }
+  return { periods, byPeriod, header, headerRow };
+}
+
+export class GoogleStore {
+  constructor(spreadsheetId) {
+    this.kind = 'google';
+    this.id = spreadsheetId;
+    this.rowById = new Map();
+    this.meta = null;
+  }
+
+  async fetchMeta() {
+    this.meta = await sheetsApi.meta(this.id);
+    return this.meta;
+  }
+
+  grid(title) {
+    return this.meta?.sheets.find((s) => s.properties.title === title)?.properties || null;
+  }
+
+  // What's in the spreadsheet: is Kuwenta set up, and which tab looks like a pay-period plan?
+  async inspect() {
+    const meta = await this.fetchMeta();
+    const grids = meta.sheets.map((s) => s.properties).filter((p) => (p.sheetType || 'GRID') === 'GRID');
+    const titles = grids.map((p) => p.title);
+    const isSetUp = titles.includes(TABS.settings) && titles.includes(TABS.tx);
+    const candidates = grids.filter((p) => !APP_TABS.includes(p.title) && !/ Actuals$/.test(p.title));
+    let plans = [];
+    if (candidates.length) {
+      const ranges = candidates.map((p) => `${q(p.title)}!A1:${colLetter(Math.min(p.gridProperties.columnCount, 80) - 1)}${Math.min(p.gridProperties.rowCount, 200)}`);
+      const res = await sheetsApi.batchGet(this.id, ranges, { render: 'FORMATTED_VALUE', dates: 'FORMATTED_STRING' });
+      plans = candidates.map((p, i) => detectPlan(p.title, res.valueRanges[i].values || [])).filter(Boolean);
+    }
+    return { title: meta.properties.title, isSetUp, plans, tabs: titles };
+  }
+
+  async setup({ plan, categories, accounts, rules, cutoff, current }) {
+    const layout = buildLayout({ plan, categories, accounts, rules, cutoff, current });
+    const before = await this.fetchMeta();
+    const existing = new Set(before.sheets.map((s) => s.properties.title));
+    const toCreate = layout.tabs.filter((t) => !existing.has(t.title));
+    const created = new Set(toCreate.map((t) => t.title));
+    if (toCreate.length) {
+      await sheetsApi.batchUpdate(this.id, toCreate.map((t) => ({
+        addSheet: { properties: { title: t.title, gridProperties: { rowCount: t.rows, columnCount: t.cols, frozenRowCount: t.frozenRows || 0, frozenColumnCount: t.frozenCols || 0 } } },
+      })));
+    }
+    const meta = await this.fetchMeta();
+    const sheetId = Object.fromEntries(meta.sheets.map((s) => [s.properties.title, s.properties.sheetId]));
+
+    // Existing formula tabs (repair): make sure they're big enough, then clear their values.
+    const grow = [];
+    for (const t of layout.tabs) {
+      if (created.has(t.title)) continue;
+      const g = this.grid(t.title)?.gridProperties;
+      if (g && (g.rowCount < t.rows || g.columnCount < t.cols) && [layout.actualsTab, TABS.pva, TABS.tx].includes(t.title)) {
+        grow.push({ updateSheetProperties: { properties: { sheetId: sheetId[t.title], gridProperties: { rowCount: Math.max(g.rowCount, t.rows), columnCount: Math.max(g.columnCount, t.cols) } }, fields: 'gridProperties(rowCount,columnCount)' } });
+      }
+    }
+    if (grow.length) await sheetsApi.batchUpdate(this.id, grow);
+    const clear = [layout.actualsTab, TABS.pva].filter((t) => !created.has(t)).map((t) => q(t));
+    if (clear.length) await sheetsApi.batchClear(this.id, clear);
+
+    // Formulas (parsed by Sheets), then plain data (stored exactly as given).
+    await sheetsApi.batchUpdateValues(this.id, [layout.txFormulas, layout.actualsValues, layout.pvaValues], 'USER_ENTERED');
+    const raw = [layout.pvaPeriod];
+    if (created.has(TABS.tx)) raw.push(layout.txHeader);
+    if (created.has(TABS.settings)) raw.push(...layout.settingsValues);
+    if (created.has(TABS.cats)) raw.push(layout.categoriesValues);
+    if (created.has(TABS.rules)) raw.push(layout.rulesValues);
+    await sheetsApi.batchUpdateValues(this.id, raw, 'RAW');
+
+    const fmt = layout.format(sheetId, created);
+    if (fmt.length) await sheetsApi.batchUpdate(this.id, fmt);
+    await this.fetchMeta();
+    return { created: [...created], actualsTab: layout.actualsTab };
+  }
+
+  async isSetUp() {
+    const meta = await this.fetchMeta();
+    const titles = meta.sheets.map((s) => s.properties.title);
+    return titles.includes(TABS.settings) && titles.includes(TABS.tx);
+  }
+
+  async load() {
+    const meta = this.meta || await this.fetchMeta();
+    const settingsRes = await sheetsApi.batchGet(this.id, [`${q(TABS.settings)}!A1:D`]);
+    const srows = settingsRes.valueRanges[0].values || [];
+    const settings = {
+      cutoff: toNumber(srows[1]?.[1], 15) || 15,
+      planTab: text(srows[2]?.[1]),
+      actualsTab: text(srows[3]?.[1]),
+      headerRow: toNumber(srows[4]?.[1], 1) || 1,
+      schemaVersion: toNumber(srows[5]?.[1], 1),
+      apos: "'",
+    };
+    const accounts = srows.slice(ACCOUNTS_HEADER_ROW)
+      .filter((r) => text(r[0]))
+      .map((r) => ({ name: text(r[0]), type: text(r[1]) || 'Other', parser: (text(r[2]) || 'card').toLowerCase(), notes: text(r[3]) }));
+
+    const planGrid = this.grid(settings.planTab);
+    const ranges = [`${q(TABS.cats)}!A2:E`, `${q(TABS.rules)}!A2:I`, `${q(TABS.tx)}!A2:L`];
+    if (planGrid) ranges.push(`${q(settings.planTab)}!A${settings.headerRow}:${colLetter(planGrid.gridProperties.columnCount - 1)}`);
+    const res = await sheetsApi.batchGet(this.id, ranges);
+    const [catR, ruleR, txR, planR] = res.valueRanges;
+
+    const categories = (catR.values || []).filter((r) => text(r[0])).map((r) => ({
+      name: text(r[0]),
+      kind: KINDS.includes(text(r[1])) ? text(r[1]) : 'Expense',
+      group: text(r[2]) || 'Other',
+      planHeader: text(r[3]),
+      notes: text(r[4]),
+    }));
+    const rules = (ruleR.values || []).map((r, i) => ({
+      row: i + 2,
+      text: text(r[0]),
+      type: text(r[1]) || 'contains',
+      account: text(r[2]),
+      flow: text(r[3]),
+      category: text(r[4]),
+      rename: text(r[5]),
+      enabled: !(r[6] === false || /^(false|no|0)$/i.test(text(r[6]))),
+      created: typeof r[7] === 'number' ? isoFromSerial(r[7]) : text(r[7]),
+      notes: text(r[8]),
+    })).filter((r) => r.text);
+    const transactions = (txR.values || []).map((r, i) => rowToTxn(r, i + 2)).filter(Boolean);
+    this.rowById = new Map(transactions.map((t) => [t.id, t.row]));
+
+    const plan = planR ? parsePlanValues(planR.values || [], settings.headerRow, categories) : { periods: [], byPeriod: new Map(), header: [] };
+    const first = plan.periods[0] && parsePeriodLabel(plan.periods[0]);
+    if (first) settings.apos = first.apos;
+    return { title: meta.properties.title, spreadsheetId: this.id, settings, accounts, categories, rules, transactions, plan };
+  }
+
+  // Can this account edit the sheet? (An empty batch update needs edit rights.)
+  async canEdit() {
+    try {
+      await sheetsApi.batchUpdate(this.id, []);
+      return true;
+    } catch (e) {
+      if (e.status === 403) return false;
+      return true; // unknown: let the first real write decide
+    }
+  }
+
+  async appendTransactions(txns) {
+    if (!txns.length) return;
+    const values = txns.map((t) => [
+      serialFromISO(t.date), t.account, t.description, t.amount, t.flow, t.category || '', t.note || '',
+      t.ref || '', t.matchId || '', t.id, t.source || '', t.by || '',
+    ]);
+    const res = await sheetsApi.append(this.id, `${q(TABS.tx)}!A:L`, values, 'RAW');
+    const m = /!\$?[A-Z]+\$?(\d+)/.exec(res.updates?.updatedRange || '');
+    if (m) {
+      const start = Number(m[1]);
+      txns.forEach((t, i) => { t.row = start + i; this.rowById.set(t.id, t.row); });
+    }
+  }
+
+  async refreshRowIndex() {
+    const res = await sheetsApi.batchGet(this.id, [`${q(TABS.tx)}!J2:J`]);
+    this.rowById = new Map();
+    (res.valueRanges[0].values || []).forEach((r, i) => { if (text(r[0])) this.rowById.set(text(r[0]), i + 2); });
+  }
+
+  // updates: [{ id, category?, note?, matchId?, by? }]
+  async updateTransactions(updates) {
+    if (!updates.length) return;
+    await this.refreshRowIndex(); // rows may have moved if you sorted or edited the sheet
+    const COL = { category: 'F', note: 'G', matchId: 'I', by: 'L' };
+    const data = [];
+    const missing = [];
+    for (const u of updates) {
+      const row = this.rowById.get(u.id) ?? (/^R\d+$/.test(u.id) ? Number(u.id.slice(1)) : null);
+      if (!row) { missing.push(u.id); continue; }
+      for (const [field, col] of Object.entries(COL)) {
+        if (field in u) data.push({ range: `${q(TABS.tx)}!${col}${row}`, values: [[u[field] ?? '']] });
+      }
+    }
+    if (data.length) await sheetsApi.batchUpdateValues(this.id, data, 'RAW');
+    if (missing.length) throw new Error(`${missing.length} transaction(s) were not found in the sheet (deleted?). Reload to refresh.`);
+  }
+
+  static ruleRow(r) {
+    return [r.text, r.type || 'contains', r.account || '', r.flow || '', r.category, r.rename || '', r.enabled !== false, r.created ? serialFromISO(r.created) : '', r.notes || ''];
+  }
+
+  async appendRules(rules) {
+    if (!rules.length) return;
+    await sheetsApi.append(this.id, `${q(TABS.rules)}!A:I`, rules.map(GoogleStore.ruleRow), 'RAW');
+  }
+
+  async replaceRules(rules) {
+    await sheetsApi.batchClear(this.id, [`${q(TABS.rules)}!A2:I`]);
+    if (rules.length) await sheetsApi.update(this.id, `${q(TABS.rules)}!A2:I${rules.length + 1}`, rules.map(GoogleStore.ruleRow), 'RAW');
+  }
+}

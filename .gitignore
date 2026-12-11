@@ -1,0 +1,13 @@
+# Never commit real statements or exports
+*.pdf
+!tests/fixtures/*.pdf
+*.csv
+statements/
+samples/
+
+# Local tooling
+.claude/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
