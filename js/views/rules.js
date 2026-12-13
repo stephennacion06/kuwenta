@@ -2,6 +2,7 @@
 import { h, clear, toast, todayISO } from '../util.js';
 import { MATCH_TYPES, compileRules, matchRule, ruleLabel } from '../rules.js';
 import { GROUP_ORDER } from '../categories.js';
+import { asksForWallet } from '../wallets.js';
 
 export function renderRules(root, ctx) {
   const st = ctx.ui.rules || (ctx.ui.rules = { draft: null, dirty: false, test: '', testFlow: 'Out' });
@@ -115,7 +116,7 @@ export function renderRules(root, ctx) {
     for (const t of data.transactions) {
       if (t.category) continue;
       const r = matchRule(t, ctx.compiled);
-      if (!r) continue;
+      if (!r || asksForWallet(t, r.category, data)) continue;
       t.category = r.category;
       t.by = `rule ${ruleLabel(r)}`;
       ctx.queueUpdate({ id: t.id, category: t.category, by: t.by });

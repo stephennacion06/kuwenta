@@ -5,6 +5,7 @@
 //   Income       – money in counts as income
 //   Transfer     – moving your own money (cash-in, paying a pay-in-full card): not counted
 export const KINDS = ['Expense', 'Debt Payment', 'Income', 'Transfer'];
+export const KIND_LABEL = { 'Expense': 'Spending', 'Debt Payment': 'Debt or card payment', 'Income': 'Income', 'Transfer': 'Moving my own money (not counted)' };
 
 const LEAD = /^[^\p{L}\p{N}(]+/u;
 export const stripIcon = (header) => String(header ?? '').replace(LEAD, '').trim();
@@ -56,6 +57,27 @@ export function categoriesFromHeaders(headers) {
     out.push({ planHeader: '', notes: '', ...extra });
   }
   return out;
+}
+
+// Plan columns that have no category yet, for example added to the plan after setup.
+export function unusedPlanColumns(data) {
+  const used = new Set(data.categories.flatMap((c) => [c.name, stripIcon(c.planHeader)]).map((x) => x.toLowerCase()));
+  return categoriesFromHeaders((data.plan?.header || []).map((text) => ({ text })))
+    .filter((c) => c.planHeader && !used.has(c.name.toLowerCase()));
+}
+
+// A category typed in while categorizing. One named like a plan column is linked to it, so
+// plan vs actual works for it right away.
+export function makeCategory(name, kind, data) {
+  const clean = stripIcon(name).replace(/\s+/g, ' ');
+  const column = unusedPlanColumns(data).find((c) => c.name.toLowerCase() === clean.toLowerCase());
+  return {
+    name: column?.name || clean,
+    kind,
+    group: column?.kind === kind ? column.group : guessGroup('', kind),
+    planHeader: column?.planHeader || '',
+    notes: '',
+  };
 }
 
 export const GROUP_ORDER = ['Card', 'Card or cash', 'Cash', 'Debts', 'Other', 'Income', 'Not spending'];

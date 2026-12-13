@@ -1,12 +1,13 @@
 // Import: drop statements, check what was read, then add only the new lines to your sheet.
 // Files are read on this page; nothing is uploaded anywhere.
-import { h, clear, money, fmtDate, toast, todayISO, round2, serialFromISO, isoFromSerial } from '../util.js';
+import { h, clear, money, fmtDate, fmtWhen, toast, todayISO, round2, serialFromISO, isoFromSerial, momentOf, shortHash } from '../util.js';
 import { readFile, readCSV, parseText, PasswordNeeded, SOURCE_LABEL } from '../import/index.js';
 import { looksLikeCSV } from '../import/csv.js';
 import { assignIds, matchCardPayments, bankOfAccount } from '../matcher.js';
 import { matchRule, ruleLabel } from '../rules.js';
 import { labelFor } from '../budget.js';
-import { GROUP_ORDER } from '../categories.js';
+import { isWallet, matchByHand, missingFee, asksForWallet } from '../wallets.js';
+import { categorySelect } from './parts.js';
 
 const HINTS = [
   ['auto', 'Detect automatically'],
@@ -83,6 +84,18 @@ export function renderImport(root, ctx) {
     processEntry(entry);
   }
 
+  // The newest balance in a GCash history is as good as counting it yourself. Older ones are
+  // left out: the days up to your last count may not be imported yet.
+  function closingCount(f) {
+    const c = f.result?.meta?.closing;
+    if (!c || !ctx.data.hasWallets || !isWallet(ctx.data.accounts.find((a) => a.name === f.account))) return null;
+    const count = { id: `C${shortHash(`closing|${f.account}|${c.date}|${c.time}|${c.amount}`)}`, date: c.date, time: c.time, account: f.account, amount: c.amount, note: `from the ${SOURCE_LABEL[f.result.source] || 'statement'}` };
+    const counts = ctx.data.checks.filter((x) => x.account === f.account);
+    const latest = Math.max(...counts.map(momentOf));
+    return counts.some((x) => x.id === count.id) || momentOf(count) < latest - 2 * 1440 ? null : count;
+  }
+  const keepsClosing = (f) => f.saveClosing ?? f.result.meta.reconciled !== false;
+
   // ---------------------------------------------------------------- review
   function buildReview() {
     const data = ctx.data;
@@ -93,7 +106,7 @@ export function renderImport(root, ctx) {
       if (f.status !== 'ready' || !f.account) continue;
       const label = SOURCE_LABEL[f.result.source] || 'Statement';
       const txns = f.result.transactions.map((t) => ({
-        date: t.date, account: f.account, description: t.description, amount: round2(t.amount), flow: t.flow,
+        date: t.date, time: t.time || '', account: f.account, description: t.description, amount: round2(t.amount), flow: t.flow,
         ref: t.ref || '', category: '', note: '', matchId: '', by: '', source: `${label}, imported ${todayISO()}`,
       }));
       assignIds(txns);
@@ -106,12 +119,15 @@ export function renderImport(root, ctx) {
         rows.push({ t, status, include: status === 'new', file: f.name, warn: src.warning || (src.guessed ? 'Money in or out was guessed from the wording. Check the sign.' : '') });
       });
     }
+    // Lines you already typed in yourself (a move, a payment) are left out, not added twice.
+    const twins = matchByHand(rows.filter((r) => r.status === 'new').map((r) => r.t), data.transactions);
+    for (const r of rows) if (twins.has(r.t)) Object.assign(r, { status: 'hand', include: false, twin: twins.get(r.t) });
     const fresh = rows.filter((r) => r.status === 'new');
 
     // Rules first (they only fill blank categories).
     for (const r of fresh) {
       const rule = matchRule(r.t, ctx.compiled);
-      if (!rule) continue;
+      if (!rule || asksForWallet(r.t, rule.category, data)) continue;
       r.t.category = rule.category;
       r.t.by = `rule ${ruleLabel(rule)}`;
       r.rule = rule;
@@ -129,13 +145,14 @@ export function renderImport(root, ctx) {
       const rowOf = new Map(fresh.map((r) => [r.t, r]));
       for (const p of pairs) for (const side of [p.payer, p.card]) { const r = rowOf.get(side); if (r) r.pair = p; }
     }
-    return { rows, pairs, copies };
+    return { rows, pairs, copies, known: data.transactions.length };
   }
 
   async function doImport(button) {
     const rv = st.review;
     const included = new Set(rv.rows.filter((r) => r.include).map((r) => r.t));
-    if (!included.size) { toast('Nothing is ticked to import.'); return; }
+    const counts = st.files.filter((f) => f.status === 'ready' && keepsClosing(f)).map(closingCount).filter(Boolean);
+    if (!included.size && !counts.length) { toast('Nothing is ticked to import.'); return; }
     const isCopy = (t) => Boolean(t.orig);
     const existingUpdates = [];
     for (const p of rv.pairs) {
@@ -156,13 +173,23 @@ export function renderImport(root, ctx) {
       }
     }
     const toAdd = rv.rows.filter((r) => r.include).map((r) => r.t);
+    // What you recorded by hand takes the statement's date and time, so it falls on the right
+    // side of every count, and gets the fee you may not have known about.
+    const fees = [];
+    for (const r of rv.rows) {
+      if (r.status !== 'hand' || r.include) continue;
+      const { rows, fee } = r.twin;
+      for (const t of rows) if (t.date !== r.t.date || (r.t.time && t.time !== r.t.time)) existingUpdates.push({ id: t.id, date: r.t.date, time: r.t.time });
+      if (fee) fees.push(missingFee(rows[0], fee, r.t, ctx.data.categories));
+    }
     button.disabled = true;
     button.textContent = 'Adding…';
     try {
-      await ctx.importTransactions(toAdd, existingUpdates);
+      await ctx.importTransactions([...toAdd, ...fees], existingUpdates);
+      if (counts.length) await ctx.addChecks(counts);
       const auto = toAdd.filter((t) => t.category).length;
       const matched = rv.pairs.filter((p) => included.has(p.payer) || included.has(p.card)).length;
-      toast(`Added ${toAdd.length} transaction${toAdd.length === 1 ? '' : 's'}${auto ? `, ${auto} categorized automatically` : ''}${matched ? `, ${matched} card payment${matched === 1 ? '' : 's'} matched` : ''}.`, 'good', 6000);
+      toast(`Added ${toAdd.length} transaction${toAdd.length === 1 ? '' : 's'}${auto ? `, ${auto} categorized automatically` : ''}${matched ? `, ${matched} card payment${matched === 1 ? '' : 's'} matched` : ''}${counts.length ? `. ${counts.map((c) => `${c.account} counted at ${money(c.amount)}`).join(', ')}` : ''}.`, 'good', 6000);
       st.files = [];
       st.review = null;
       const todo = ctx.data.transactions.filter((t) => !t.category).length;
@@ -171,6 +198,7 @@ export function renderImport(root, ctx) {
       button.disabled = false;
       button.textContent = 'Try again';
       ctx.onError(e, 'Import failed');
+      draw(); // if part of it was saved, those lines now show as already in the sheet
     }
   }
 
@@ -220,7 +248,7 @@ export function renderImport(root, ctx) {
       if (missing.length) {
         root.append(h('section', { class: 'card' }, h('p', { class: 'muted', style: { margin: 0 } }, `Choose which account ${missing.length === 1 ? 'this file belongs' : 'these files belong'} to, above, to see the transactions.`)));
       }
-      if (!st.review) st.review = buildReview();
+      if (st.review?.known !== ctx.data.transactions.length) st.review = buildReview();
       if (st.review.rows.length) root.append(reviewCard());
     }
   }
@@ -263,6 +291,7 @@ export function renderImport(root, ctx) {
       : m.reconciled === false ? h('span', { class: 'tag bad' }, '▲ Totals don’t match: some lines may be missing')
         : null;
     const warnings = r.transactions.filter((t) => t.warning || t.guessed).length;
+    const closing = closingCount(f);
     return h('div', { class: 'filecard' }, head,
       h('div', { class: 'row' },
         h('span', { class: 'tag accent' }, SOURCE_LABEL[r.source] || r.source),
@@ -271,6 +300,9 @@ export function renderImport(root, ctx) {
         check,
         warnings ? h('span', { class: 'tag warn' }, `● ${warnings} to double-check`) : null),
       facts.length ? h('div', { class: 'muted small' }, facts.join(' · ')) : null,
+      closing ? h('label', { class: 'check small' },
+        h('input', { type: 'checkbox', checked: keepsClosing(f), onchange: (e) => { f.saveClosing = e.target.checked; draw(); } }),
+        `Also save its last balance, ${money(closing.amount)} on ${fmtWhen(closing)}, as a ${f.account} count`) : null,
       h('div', { class: 'row' }, h('label', { class: 'field' }, h('span', null, 'Account'), accountSel),
         h('label', { class: 'field' }, h('span', null, 'Statement type'), hintSelect(f))),
       r.source === 'csv' ? csvMapping(f) : null,
@@ -300,32 +332,30 @@ export function renderImport(root, ctx) {
           h('option', { value: 'in', selected: f.positiveIs === 'in' }, 'money in'))));
   }
 
-  function categorySelect(t, onChange) {
-    const cats = [...ctx.data.categories].sort((a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group));
-    return h('select', { class: 'input', 'aria-label': `Category for ${t.description}`, onchange: (e) => onChange(e.target.value) },
-      h('option', { value: '' }, 'Categorize later'),
-      cats.map((c) => h('option', { value: c.name, selected: c.name === t.category }, c.name)));
-  }
-
   function reviewCard() {
     const rv = st.review;
-    const counts = { new: 0, existing: 0, dup: 0 };
+    const counts = { new: 0, existing: 0, dup: 0, hand: 0 };
     rv.rows.forEach((r) => { counts[r.status]++; });
-    const shown = rv.rows.filter((r) => !st.hideOld || r.status === 'new');
-    const selected = rv.rows.filter((r) => r.include).length;
-    const importBtn = h('button', { class: 'btn primary', disabled: !selected, onclick: (e) => doImport(e.currentTarget) },
-      `Add ${selected} to ${ctx.mode === 'demo' ? 'demo' : 'sheet'}`);
+    const shown = rv.rows.filter((r) => !st.hideOld || r.status === 'new' || r.status === 'hand');
+    const balance = st.files.some((f) => f.status === 'ready' && keepsClosing(f) && closingCount(f));
+    const importBtn = h('button', { class: 'btn primary', onclick: (e) => doImport(e.currentTarget) });
     const updateBtn = () => {
       const n = rv.rows.filter((r) => r.include).length;
-      importBtn.textContent = `Add ${n} to ${ctx.mode === 'demo' ? 'demo' : 'sheet'}`;
-      importBtn.disabled = !n;
+      importBtn.textContent = n || !balance ? `Add ${n} to ${ctx.mode === 'demo' ? 'demo' : 'sheet'}` : 'Save the balance';
+      importBtn.disabled = !n && !balance;
     };
+    updateBtn();
     const settings = ctx.data.settings;
     const body = shown.map((r) => {
       const t = r.t;
       const tags = [];
       if (r.status === 'existing') tags.push(h('span', { class: 'tag' }, 'Already in sheet'));
       if (r.status === 'dup') tags.push(h('span', { class: 'tag' }, 'Duplicate'));
+      if (r.status === 'hand') {
+        const { rows: [own], fee } = r.twin;
+        tags.push(h('span', { class: 'tag accent', title: `${fmtDate(own.date)}: ${own.description}, ${money(own.amount)}. Tick this line only if it is something else.` }, 'You recorded this'));
+        if (fee) tags.push(h('span', { class: 'tag accent', title: 'The statement shows a fee you did not type in. It is added to your move.' }, `+ ${money(fee)} fee`));
+      }
       if (r.pair) {
         const other = r.pair.payer === t ? r.pair.card : r.pair.payer;
         tags.push(h('span', { class: 'tag accent', title: `Matched with ${other.account}, ${fmtDate(other.date)}: ${other.description}` }, `↔ ${other.account}`));
@@ -339,15 +369,15 @@ export function renderImport(root, ctx) {
         h('td', null, t.account),
         h('td', { class: 'desc' }, t.description, t.ref ? h('span', { class: 'sub' }, `Ref ${t.ref}`) : null),
         h('td', { class: 'num' }, h('span', { class: t.flow === 'In' ? 'flow-in' : 'flow-out' }, money(t.amount))),
-        h('td', null, h('div', { class: 'row', style: { gap: '.3rem' } }, tags)),
-        h('td', null, r.status === 'new' ? categorySelect(t, (v) => { t.category = v; t.by = v ? 'you' : ''; }) : h('span', { class: 'muted small' }, '')));
+        h('td', { class: 'status' }, h('div', { class: 'row', style: { gap: '.3rem' } }, tags)),
+        h('td', null, r.status === 'new' || r.status === 'hand' ? categorySelect(ctx, { value: t.category, blank: 'Categorize later', label: `Category for ${t.description}`, flow: t.flow, onChange: (v) => { t.category = v; t.by = v ? 'you' : ''; } }) : null));
       return tr;
     });
     return h('section', { class: 'card' },
       h('div', { class: 'card-head' },
         h('div', null, h('h2', null, 'Review'),
           h('p', { class: 'muted small', style: { margin: 0 } },
-            `${counts.new} new`, counts.existing ? ` · ${counts.existing} already in your sheet` : '', counts.dup ? ` · ${counts.dup} duplicates` : '',
+            `${counts.new} new`, counts.existing ? ` · ${counts.existing} already in your sheet` : '', counts.dup ? ` · ${counts.dup} duplicates` : '', counts.hand ? ` · ${counts.hand} you recorded by hand` : '',
             rv.pairs.length ? ` · ${rv.pairs.length} card payment${rv.pairs.length === 1 ? '' : 's'} matched` : '')),
         h('div', { class: 'row' },
           counts.existing + counts.dup ? h('label', { class: 'check small' }, h('input', { type: 'checkbox', checked: st.hideOld, onchange: (e) => { st.hideOld = e.target.checked; draw(); } }), 'Hide lines already imported') : null,

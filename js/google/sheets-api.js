@@ -40,7 +40,7 @@ const enc = (range) => encodeURIComponent(range);
 
 export const sheetsApi = {
   meta: (id) => request('GET', `/${id}`, {
-    query: { fields: 'spreadsheetId,properties(title,locale),sheets(properties(sheetId,title,index,sheetType,gridProperties),charts(chartId))' },
+    query: { fields: 'spreadsheetId,properties(title,locale),sheets(properties(sheetId,title,index,sheetType,gridProperties),charts(chartId,spec(title)))' },
   }),
   batchGet: (id, ranges, { render = 'UNFORMATTED_VALUE', dates = 'SERIAL_NUMBER' } = {}) => request('GET', `/${id}/values:batchGet`, {
     query: { ranges, valueRenderOption: render, dateTimeRenderOption: dates, majorDimension: 'ROWS' },

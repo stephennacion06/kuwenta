@@ -123,7 +123,7 @@ export function renderSettings(root, ctx) {
       const cutoff = Math.min(27, Math.max(1, Math.round(Number(w.cutoff) || 15)));
       const ok = await confirmDialog({
         title: `Add Kuwenta’s tabs to “${info.title}”?`,
-        message: `This adds ${[TABS.tx, TABS.cats, TABS.rules, `${plan.tab} Actuals`, TABS.pva, TABS.settings].join(', ')}. Your existing tabs, including “${plan.tab}”, are not changed. Tip: try it on a copy of your sheet first (File → Make a copy).`,
+        message: `This adds ${[TABS.tx, TABS.cats, TABS.rules, `${plan.tab} Actuals`, TABS.pva, TABS.wallets, TABS.settings].join(', ')}. Your existing tabs, including “${plan.tab}”, are not changed. Tip: try it on a copy of your sheet first (File → Make a copy).`,
         okText: 'Add tabs',
       });
       if (!ok) return;
@@ -185,17 +185,12 @@ export function renderSettings(root, ctx) {
   function connectedCard() {
     const d = ctx.data;
     const repair = h('button', { class: 'btn', onclick: async () => {
-      const ok = await confirmDialog({ title: 'Rebuild the formula tabs?', message: `Rewrites the formulas in “${d.settings.actualsTab}”, “${TABS.pva}” and the derived columns of “${TABS.tx}”. Your transactions, rules and categories are kept.`, okText: 'Rebuild' });
+      const ok = await confirmDialog({ title: 'Rebuild the formula tabs?', message: `Rewrites the formulas in “${d.settings.actualsTab}”, “${TABS.pva}”, “${TABS.wallets}” and the derived columns of “${TABS.tx}”, and links categories to plan columns with the same name. Your transactions, rules, categories and counts are kept.`, okText: 'Rebuild' });
       if (!ok) return;
       repair.disabled = true;
       try {
-        const info = await ctx.store.inspect();
-        const plan = info.plans.find((x) => x.tab === d.settings.planTab);
-        if (!plan) throw new Error(`The plan tab “${d.settings.planTab}” was not found or has no pay-period rows.`);
-        const current = periodLabel(todayISO(), d.settings.cutoff, plan.apos);
-        await ctx.store.setup({ plan, categories: d.categories, accounts: d.accounts, rules: d.rules, cutoff: d.settings.cutoff, current: plan.periods.includes(current) ? current : plan.periods[0] });
+        await ctx.rebuildSheet();
         toast('Formulas rebuilt.', 'good');
-        await ctx.reload();
       } catch (e) { ctx.onError(e, 'Rebuild failed'); }
       repair.disabled = false;
     } }, 'Rebuild formulas');
@@ -208,7 +203,7 @@ export function renderSettings(root, ctx) {
         h('dt', null, 'Pay periods'), h('dd', null, `1st half = day 1–${d.settings.cutoff}, 2nd half = day ${d.settings.cutoff + 1}–end`),
         h('dt', null, 'Your access'), h('dd', null, ctx.canWrite ? 'Can edit' : 'View only'),
         h('dt', null, 'Ledger'), h('dd', null, `${d.transactions.length} transactions, ${d.rules.length} rules, ${d.categories.length} categories, ${d.accounts.length} accounts`)),
-      h('p', { class: 'muted small', style: { marginTop: '.75rem' } }, `To rename categories, change a Kind or add an account, edit the “${TABS.cats}” or “${TABS.settings}” tab, then reload here.`),
+      h('p', { class: 'muted small', style: { marginTop: '.75rem' } }, `Add categories while categorizing, and wallets on the Wallets page. To rename a category, change its Kind or add a card, edit the “${TABS.cats}” or “${TABS.settings}” tab, then reload here.`),
       h('div', { class: 'row' },
         h('button', { class: 'btn', onclick: () => ctx.reload() }, 'Reload from sheet'),
         ctx.canWrite ? repair : null));
@@ -250,7 +245,7 @@ export function renderSettings(root, ctx) {
         h('li', null, 'Statements are read inside this page. They are never uploaded; only the transactions you approve are written to your sheet.'),
         h('li', null, 'PDF passwords are used once to open the file and kept only in this tab’s memory.'),
         h('li', null, 'The page talks only to Google (sign-in and the Sheets API) and loads its PDF reader from jsDelivr. There is no server, analytics or tracking.'),
-        h('li', null, 'Anyone you share the sheet with can see the transactions in it. Share as Viewer.')));
+        h('li', null, 'Anyone you share the sheet with can see the transactions and wallet balances in it. Share as Viewer.')));
   }
 }
 

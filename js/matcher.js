@@ -5,7 +5,7 @@
 //
 // Matching: a card payment shows up twice — once where the money left (GCash "Bills Payment
 // to BDO") and once on the card statement ("PAYMENT - THANK YOU"). We pair them so the
-// payment is counted once: the paying side carries the budget category (e.g. "BDO Gold Pay"),
+// payment is counted once: the paying side carries the budget category (e.g. "BDO Card Pay"),
 // the card side becomes "Card Payment" (a transfer, not spending).
 import { normDesc, shortHash, daysBetween } from './util.js';
 

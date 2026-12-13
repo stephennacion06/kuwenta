@@ -108,6 +108,34 @@ export function fmtDate(iso, { year = true } = {}) {
   return year ? `${MON[m - 1]} ${d}, ${y}` : `${MON[m - 1]} ${d}`;
 }
 
+// ---------- times: "HH:MM", or '' when only the date is known (counts as the start of the day) ----------
+const timeFromMinutes = (min) => `${pad2(Math.floor(min / 60))}:${pad2(min % 60)}`;
+export function minutesOf(time) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(time || '');
+  return m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+}
+export function nowTime() {
+  const d = new Date();
+  return timeFromMinutes(d.getHours() * 60 + d.getMinutes());
+}
+// Whole minutes on one line, so any two dated things can be put in order.
+export const momentOf = (x) => serialFromISO(x.date) * 1440 + minutesOf(x.time);
+export function atMoment(m) {
+  const min = m % 1440;
+  return { date: isoFromSerial(Math.floor(m / 1440)), time: min ? timeFromMinutes(min) : '' };
+}
+// Google Sheets keeps the time as the fraction of a date's serial number.
+export const serialOf = (x) => serialFromISO(x.date) + minutesOf(x.time) / 1440;
+export function timeFromSerial(n) {
+  const min = Math.min(1439, Math.round((n - Math.floor(n)) * 1440));
+  return min > 0 ? timeFromMinutes(min) : '';
+}
+export function fmtTime(time) {
+  const min = minutesOf(time), hour = Math.floor(min / 60);
+  return `${hour % 12 || 12}:${pad2(min % 60)} ${hour < 12 ? 'AM' : 'PM'}`;
+}
+export const fmtWhen = (x, opts) => `${fmtDate(x.date, opts)}${x.time ? `, ${fmtTime(x.time)}` : ''}`;
+
 // ---------- text ----------
 export function normDesc(str) {
   return String(str || '')
@@ -180,7 +208,8 @@ export function promptDialog({ title, message, label, type = 'text', placeholder
   });
 }
 
-export function confirmDialog({ title, message, okText = 'Continue', danger = false }) {
+// Resolves true (OK), false (cancelled) or 'other' (the optional second answer).
+export function confirmDialog({ title, message, okText = 'Continue', otherText = '', danger = false }) {
   return new Promise((resolve) => {
     const dlg = h('dialog', { class: 'dialog' });
     const form = h('form', { method: 'dialog', class: 'dialog-body' },
@@ -188,10 +217,11 @@ export function confirmDialog({ title, message, okText = 'Continue', danger = fa
       message ? h('p', { class: 'muted' }, message) : null,
       h('div', { class: 'row end' },
         h('button', { type: 'button', class: 'btn ghost', onclick: () => dlg.close('cancel') }, 'Cancel'),
+        otherText ? h('button', { type: 'button', class: 'btn', onclick: () => dlg.close('other') }, otherText) : null,
         h('button', { type: 'submit', value: 'ok', class: `btn ${danger ? 'danger' : 'primary'}` }, okText)));
     dlg.append(form);
     document.body.append(dlg);
-    dlg.addEventListener('close', () => { const ok = dlg.returnValue === 'ok'; dlg.remove(); resolve(ok); });
+    dlg.addEventListener('close', () => { const v = dlg.returnValue; dlg.remove(); resolve(v === 'other' ? v : v === 'ok'); });
     dlg.showModal();
   });
 }

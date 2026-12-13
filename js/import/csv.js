@@ -65,6 +65,7 @@ export function csvToTransactions(rows, mapping, { positiveIs = 'out' } = {}) {
     if (!d || amount == null || !description) { skipped.push(r.join(' | ')); continue; }
     transactions.push({
       date: isoFromParts(d.y ?? now, d.m, d.d),
+      time: d.time,
       description,
       amount: round2(amount),
       flow,

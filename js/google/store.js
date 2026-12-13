@@ -1,30 +1,33 @@
 // Reads and writes your spreadsheet through the Sheets API. Data never goes anywhere else.
 import { sheetsApi } from './sheets-api.js';
-import { TABS, ACCOUNTS_HEADER_ROW, APP_TABS, detectPlan, buildLayout, txRowFormats, ruleRowFormats } from './schema.js';
-import { KINDS } from '../categories.js';
-import { parsePeriodLabel } from '../periods.js';
+import {
+  TABS, ACCOUNTS_HEADER_ROW, CHECKS_HEADER_ROW, CHECK_HEADERS, CHART_TITLE, SCHEMA_VERSION, APP_TABS, detectPlan, buildLayout,
+  txRowFormats, ruleRowFormats, categoryRowFormats, accountRowFormats, checkRowFormats,
+} from './schema.js';
+import { KINDS, stripIcon, isAutoColumn } from '../categories.js';
+import { parsePeriodLabel, periodLabel } from '../periods.js';
 import { parseDateAt } from '../import/common.js';
-import { colLetter, quoteSheet as q, isoFromSerial, serialFromISO, isoFromParts, toNumber } from '../util.js';
+import { colLetter, quoteSheet as q, isoFromSerial, timeFromSerial, serialFromISO, serialOf, isoFromParts, todayISO, toNumber, round2 } from '../util.js';
 
 const text = (v) => (v == null ? '' : String(v).trim());
 
-function looseDate(v) {
-  if (typeof v === 'number' && v > 20000) return isoFromSerial(v);
+function looseWhen(v) {
+  if (typeof v === 'number' && v > 20000) return { date: isoFromSerial(v), time: timeFromSerial(v) };
   const s = text(v);
   if (!s) return null;
   const d = parseDateAt(s);
-  return d && d.y ? isoFromParts(d.y, d.m, d.d) : null;
+  return d && d.y ? { date: isoFromParts(d.y, d.m, d.d), time: d.time } : null;
 }
 
 function rowToTxn(r, row) {
-  const date = looseDate(r[0]);
+  const when = looseWhen(r[0]);
   const amountRaw = toNumber(r[3], NaN);
-  if (!date || !Number.isFinite(amountRaw)) return null;
+  if (!when || !Number.isFinite(amountRaw)) return null;
   const flowText = text(r[4]).toLowerCase();
   const flow = flowText.startsWith('in') ? 'In' : 'Out';
   return {
     row,
-    date,
+    ...when,
     account: text(r[1]),
     description: text(r[2]),
     amount: Math.abs(amountRaw),
@@ -37,6 +40,13 @@ function rowToTxn(r, row) {
     source: text(r[10]),
     by: text(r[11]),
   };
+}
+
+function rowToCheck(r, row) {
+  const when = looseWhen(r[0]);
+  const amount = toNumber(r[2], NaN);
+  if (!when || !text(r[1]) || !Number.isFinite(amount)) return null;
+  return { row, ...when, account: text(r[1]), amount: round2(amount), note: text(r[3]), id: text(r[4]) || `K${row}` };
 }
 
 export function parsePlanValues(values, headerRow, categories) {
@@ -60,7 +70,7 @@ export function parsePlanValues(values, headerRow, categories) {
     }
     byPeriod.set(label, m);
   }
-  return { periods, byPeriod, header, headerRow };
+  return { periods, byPeriod, header, headerRow, values };
 }
 
 export class GoogleStore {
@@ -78,6 +88,12 @@ export class GoogleStore {
 
   grid(title) {
     return this.meta?.sheets.find((s) => s.properties.title === title)?.properties || null;
+  }
+
+  // The size of the Wallets tab. Null when there is none, or when it is too small to be ours.
+  walletsGrid() {
+    const g = this.grid(TABS.wallets)?.gridProperties;
+    return g && g.rowCount > CHECKS_HEADER_ROW && g.columnCount > CHECK_HEADERS.length ? g : null;
   }
 
   // What's in the spreadsheet: is Kuwenta set up, and which tab looks like a pay-period plan?
@@ -102,6 +118,15 @@ export class GoogleStore {
     const existing = new Set(before.sheets.map((s) => s.properties.title));
     const toCreate = layout.tabs.filter((t) => !existing.has(t.title));
     const created = new Set(toCreate.map((t) => t.title));
+    if (existing.has(TABS.wallets)) {
+      // It may be a tab of your own that happens to have this name: never write into that. One
+      // Kuwenta started but could not finish (the list's header is written last) is completed.
+      const rows = this.walletsGrid() ? (await sheetsApi.batchGet(this.id, [`${q(TABS.wallets)}!A1:F${CHECKS_HEADER_ROW}`])).valueRanges[0].values || [] : null;
+      const finished = text(rows?.[CHECKS_HEADER_ROW - 1]?.[0]) === CHECK_HEADERS[0];
+      const started = rows && (text(rows[1]?.[0]) === layout.walletsValues.values[1][0] || !rows.some((r) => r.some((v) => text(v))));
+      if (!finished && !started) throw new Error(`Your sheet already has a tab of its own named “${TABS.wallets}”. Rename that tab, then try again.`);
+      if (!finished) created.add(TABS.wallets);
+    }
     if (toCreate.length) {
       await sheetsApi.batchUpdate(this.id, toCreate.map((t) => ({
         addSheet: { properties: { title: t.title, gridProperties: { rowCount: t.rows, columnCount: t.cols, frozenRowCount: t.frozenRows || 0, frozenColumnCount: t.frozenCols || 0 } } },
@@ -110,7 +135,7 @@ export class GoogleStore {
     const meta = await this.fetchMeta();
     const sheetId = Object.fromEntries(meta.sheets.map((s) => [s.properties.title, s.properties.sheetId]));
 
-    // Existing formula tabs (repair): make sure they're big enough, then clear their values.
+    // Existing formula tabs (repair): make sure they're big enough.
     const grow = [];
     for (const t of layout.tabs) {
       if (created.has(t.title)) continue;
@@ -120,22 +145,56 @@ export class GoogleStore {
       }
     }
     if (grow.length) await sheetsApi.batchUpdate(this.id, grow);
-    const clear = [layout.actualsTab, TABS.pva].filter((t) => !created.has(t)).map((t) => q(t));
-    if (clear.length) await sheetsApi.batchClear(this.id, clear);
 
-    // Formulas (parsed by Sheets), then plain data (stored exactly as given).
-    await sheetsApi.batchUpdateValues(this.id, [layout.txFormulas, layout.actualsValues, layout.pvaValues], 'USER_ENTERED');
-    const raw = [layout.pvaPeriod];
+    // Formulas (parsed by Sheets), then plain data (stored exactly as given). Old formulas are
+    // written over, not cleared first, so an interrupted rebuild never leaves a tab blank.
+    await sheetsApi.batchUpdateValues(this.id, [layout.txFormulas, layout.actualsValues, layout.pvaValues, layout.walletsValues], 'USER_ENTERED');
+    const raw = [];
+    if (current !== null) raw.push(layout.pvaPeriod);
     if (created.has(TABS.tx)) raw.push(layout.txHeader);
     if (created.has(TABS.settings)) raw.push(...layout.settingsValues);
+    else raw.push({ range: `${q(TABS.settings)}!A6:B6`, values: [['Schema version', SCHEMA_VERSION]] });
     if (created.has(TABS.cats)) raw.push(layout.categoriesValues);
     if (created.has(TABS.rules)) raw.push(layout.rulesValues);
     await sheetsApi.batchUpdateValues(this.id, raw, 'RAW');
 
-    const fmt = layout.format(sheetId, created);
+    // Then wipe what an older, larger layout left to the right of or below the new one.
+    const stale = [];
+    for (const [title, end] of Object.entries(layout.ends)) {
+      const g = created.has(title) ? null : this.grid(title)?.gridProperties;
+      if (!g) continue;
+      if (title === layout.actualsTab && g.columnCount > end.cols) stale.push(`${q(title)}!${colLetter(end.cols)}1:${colLetter(g.columnCount - 1)}`);
+      if (g.rowCount > end.rows) stale.push(`${q(title)}!A${end.rows + 1}:${colLetter(end.cols - 1)}`);
+    }
+    if (stale.length) await sheetsApi.batchClear(this.id, stale);
+
+    const chart = meta.sheets.find((s) => s.properties.title === TABS.pva)?.charts?.find((c) => c.spec?.title === CHART_TITLE);
+    const fmt = layout.format(sheetId, created, chart?.chartId);
     if (fmt.length) await sheetsApi.batchUpdate(this.id, fmt);
+    // Last: the Wallets tab counts as ready (see load) once everything above has worked.
+    await sheetsApi.batchUpdateValues(this.id, [layout.checksHeader], 'RAW');
     await this.fetchMeta();
     return { created: [...created], actualsTab: layout.actualsTab };
+  }
+
+  // Rewrites the formula tabs from what the sheet holds now, and adds tabs that are missing.
+  async rebuild({ keepPeriod = false } = {}) {
+    const info = await this.inspect();
+    const d = await this.load();
+    const plan = info.plans.find((x) => x.tab === d.settings.planTab);
+    if (!plan) throw new Error(`The plan tab “${d.settings.planTab}” was not found or has no pay-period rows.`);
+    // A plan column added after setup links to the category that has its name.
+    const links = [];
+    for (const c of d.categories) {
+      const column = !c.planHeader && plan.headers.find((x) => !isAutoColumn(x.text) && stripIcon(x.text).toLowerCase() === c.name.toLowerCase());
+      if (!column) continue;
+      c.planHeader = column.text;
+      links.push({ range: `${q(TABS.cats)}!D${c.row}`, values: [[column.text]] });
+    }
+    if (links.length) await sheetsApi.batchUpdateValues(this.id, links, 'RAW');
+    const now = periodLabel(todayISO(), d.settings.cutoff, plan.apos);
+    const current = keepPeriod ? null : plan.periods.includes(now) ? now : plan.periods[0];
+    return this.setup({ plan, categories: d.categories, accounts: d.accounts, rules: d.rules, cutoff: d.settings.cutoff, current });
   }
 
   async isSetUp() {
@@ -161,19 +220,21 @@ export class GoogleStore {
       .map((r) => ({ name: text(r[0]), type: text(r[1]) || 'Other', parser: (text(r[2]) || 'card').toLowerCase(), notes: text(r[3]) }));
 
     const planGrid = this.grid(settings.planTab);
-    const ranges = [`${q(TABS.cats)}!A2:E`, `${q(TABS.rules)}!A2:I`, `${q(TABS.tx)}!A2:L`];
-    if (planGrid) ranges.push(`${q(settings.planTab)}!A${settings.headerRow}:${colLetter(planGrid.gridProperties.columnCount - 1)}`);
-    const res = await sheetsApi.batchGet(this.id, ranges);
-    const [catR, ruleR, txR, planR] = res.valueRanges;
+    const ranges = { cats: `${q(TABS.cats)}!A2:E`, rules: `${q(TABS.rules)}!A2:I`, tx: `${q(TABS.tx)}!A2:L` };
+    if (planGrid) ranges.plan = `${q(settings.planTab)}!A${settings.headerRow}:${colLetter(planGrid.gridProperties.columnCount - 1)}`;
+    if (this.walletsGrid()) ranges.checks = `${q(TABS.wallets)}!A${CHECKS_HEADER_ROW}:E`;
+    const res = await sheetsApi.batchGet(this.id, Object.values(ranges));
+    const rows = Object.fromEntries(Object.keys(ranges).map((key, i) => [key, res.valueRanges[i].values || []]));
 
-    const categories = (catR.values || []).filter((r) => text(r[0])).map((r) => ({
+    const categories = rows.cats.map((r, i) => ({
+      row: i + 2,
       name: text(r[0]),
       kind: KINDS.includes(text(r[1])) ? text(r[1]) : 'Expense',
       group: text(r[2]) || 'Other',
       planHeader: text(r[3]),
       notes: text(r[4]),
-    }));
-    const rules = (ruleR.values || []).map((r, i) => ({
+    })).filter((c) => c.name);
+    const rules = rows.rules.map((r, i) => ({
       row: i + 2,
       text: text(r[0]),
       type: text(r[1]) || 'contains',
@@ -185,13 +246,17 @@ export class GoogleStore {
       created: typeof r[7] === 'number' ? isoFromSerial(r[7]) : text(r[7]),
       notes: text(r[8]),
     })).filter((r) => r.text);
-    const transactions = (txR.values || []).map((r, i) => rowToTxn(r, i + 2)).filter(Boolean);
+    const transactions = rows.tx.map((r, i) => rowToTxn(r, i + 2)).filter(Boolean);
     this.rowById = new Map(transactions.map((t) => [t.id, t.row]));
 
-    const plan = planR ? parsePlanValues(planR.values || [], settings.headerRow, categories) : { periods: [], byPeriod: new Map(), header: [] };
+    // Sheets connected before wallets existed have no Wallets tab yet (the Wallets page adds it).
+    const hasWallets = text(rows.checks?.[0]?.[0]) === CHECK_HEADERS[0];
+    const checks = hasWallets ? rows.checks.slice(1).map((r, i) => rowToCheck(r, CHECKS_HEADER_ROW + 1 + i)).filter(Boolean) : [];
+
+    const plan = rows.plan ? parsePlanValues(rows.plan, settings.headerRow, categories) : { periods: [], byPeriod: new Map(), header: [] };
     const first = plan.periods[0] && parsePeriodLabel(plan.periods[0]);
     if (first) settings.apos = first.apos;
-    return { title: meta.properties.title, spreadsheetId: this.id, settings, accounts, categories, rules, transactions, plan };
+    return { title: meta.properties.title, spreadsheetId: this.id, settings, accounts, categories, rules, transactions, checks, hasWallets, plan };
   }
 
   // Can this account edit the sheet? (An empty batch update needs edit rights.)
@@ -208,20 +273,20 @@ export class GoogleStore {
   async appendTransactions(txns) {
     if (!txns.length) return;
     const values = txns.map((t) => [
-      serialFromISO(t.date), t.account, t.description, t.amount, t.flow, t.category || '', t.note || '',
+      serialOf(t), t.account, t.description, t.amount, t.flow, t.category || '', t.note || '',
       t.ref || '', t.matchId || '', t.id, t.source || '', t.by || '',
     ]);
     const start = await this.writeBelow(TABS.tx, 'L', values, txRowFormats);
     txns.forEach((t, i) => { t.row = start + i; this.rowById.set(t.id, t.row); });
   }
 
-  // Writes rows just below the last used row of a tab (columns A..lastCol) and returns the first
-  // row number, growing the tab first when needed. Not values.append: its "table" search can stop
-  // at a cleared row, and the rows it inserts may copy the header's look instead of the date and
-  // peso formats of the rows below it.
-  async writeBelow(tab, lastCol, values, rowFormats) {
-    const res = await sheetsApi.batchGet(this.id, [`${q(tab)}!A2:${lastCol}`]);
-    const start = 2 + (res.valueRanges[0].values || []).length; // empty rows at the end are not returned
+  // Writes rows just below the last used row of a list (columns A..lastCol, data from `firstRow`)
+  // and returns the first row number, growing the tab first when needed. Not values.append: its
+  // "table" search can stop at a cleared row, and the rows it inserts may copy the header's look
+  // instead of the date and peso formats of the rows below it.
+  async writeBelow(tab, lastCol, values, rowFormats, firstRow = 2) {
+    const res = await sheetsApi.batchGet(this.id, [`${q(tab)}!A${firstRow}:${lastCol}`]);
+    const start = firstRow + (res.valueRanges[0].values || []).length; // empty rows at the end are not returned
     const end = start + values.length - 1;
     const props = (await this.fetchMeta()).sheets.find((s) => s.properties.title === tab)?.properties;
     if (!props) throw new Error(`The “${tab}” tab is missing from the sheet.`);
@@ -243,7 +308,7 @@ export class GoogleStore {
     (res.valueRanges[0].values || []).forEach((r, i) => { if (text(r[0])) this.rowById.set(text(r[0]), i + 2); });
   }
 
-  // updates: [{ id, category?, note?, matchId?, by? }]
+  // updates: [{ id, category?, note?, matchId?, by?, date? and time? (together) }]
   async updateTransactions(updates) {
     if (!updates.length) return;
     await this.refreshRowIndex(); // rows may have moved if you sorted or edited the sheet
@@ -253,12 +318,44 @@ export class GoogleStore {
     for (const u of updates) {
       const row = this.rowById.get(u.id) ?? (/^R\d+$/.test(u.id) ? Number(u.id.slice(1)) : null);
       if (!row) { missing.push(u.id); continue; }
+      if (u.date) data.push({ range: `${q(TABS.tx)}!A${row}`, values: [[serialOf(u)]] });
       for (const [field, col] of Object.entries(COL)) {
         if (field in u) data.push({ range: `${q(TABS.tx)}!${col}${row}`, values: [[u[field] ?? '']] });
       }
     }
     if (data.length) await sheetsApi.batchUpdateValues(this.id, data, 'RAW');
     if (missing.length) throw new Error(`${missing.length} transaction(s) were not found in the sheet (deleted?). Reload to refresh.`);
+  }
+
+  // Empties rows found by their ID. They are cleared, not deleted: clearing twice (a retried
+  // request) is harmless, while deleting twice would take the next row with it.
+  async clearRows(tab, idCol, firstRow, ids) {
+    if (!ids.length) return;
+    const res = await sheetsApi.batchGet(this.id, [`${q(tab)}!${idCol}${firstRow}:${idCol}`]);
+    const want = new Set(ids);
+    const last = tab === TABS.tx ? 'L' : idCol;
+    const ranges = (res.valueRanges[0].values || [])
+      .map((r, i) => (want.has(text(r[0])) ? `${q(tab)}!A${firstRow + i}:${last}${firstRow + i}` : null)).filter(Boolean);
+    if (ranges.length) await sheetsApi.batchClear(this.id, ranges);
+  }
+
+  async removeTransactions(ids) {
+    await this.clearRows(TABS.tx, 'J', 2, ids);
+    for (const id of ids) this.rowById.delete(id);
+  }
+
+  async addChecks(checks) {
+    if (checks.length) await this.writeBelow(TABS.wallets, 'E', checks.map((c) => [serialOf(c), c.account, c.amount, c.note || '', c.id]), checkRowFormats, CHECKS_HEADER_ROW + 1);
+  }
+
+  async removeChecks(ids) { await this.clearRows(TABS.wallets, 'E', CHECKS_HEADER_ROW + 1, ids); }
+
+  async addAccount(a) {
+    await this.writeBelow(TABS.settings, 'D', [[a.name, a.type, a.parser, a.notes || '']], accountRowFormats, ACCOUNTS_HEADER_ROW + 1);
+  }
+
+  async addCategory(c) {
+    await this.writeBelow(TABS.cats, 'E', [[c.name, c.kind, c.group, c.planHeader || '', c.notes || '']], categoryRowFormats);
   }
 
   static ruleRow(r) {

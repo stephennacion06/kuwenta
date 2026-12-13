@@ -3,6 +3,7 @@ import { h, s, clear, money, fmtDate, debounce } from '../util.js';
 import { computeActuals, planFor, allPeriods, currentPeriod } from '../budget.js';
 import { parsePeriodLabel, periodRange, periodSortKey } from '../periods.js';
 import { GROUP_LABEL } from '../categories.js';
+import { moneyOnHand } from '../wallets.js';
 
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -73,6 +74,14 @@ export function renderDashboard(root, ctx) {
     const plan = planFor(data, ui.period);
     const net = act.income - act.spend;
     const planNet = plan.income - plan.spend;
+
+    // ---- money on hand: what you have now, whichever period is shown ----
+    const hand = moneyOnHand(data);
+    const gaps = hand.differences.length;
+    if (hand.counted.length || ctx.canWrite) root.append(h('section', { class: 'card kpi onhand' },
+      h('div', null, h('div', { class: 'label' }, 'Money on hand now'), h('div', { class: 'value' }, hand.counted.length ? money(hand.total) : '—')),
+      h('div', { class: 'delta' }, hand.counted.length ? hand.counted.map((s) => `${s.account.name} ${money(s.balance)}`).join(' · ') : 'Count what you have to keep track of it here.'),
+      h('a', { href: '#/wallets' }, gaps ? `${gaps} difference${gaps === 1 ? '' : 's'} to explain →` : hand.counted.length ? 'Wallets →' : 'Count your money →')));
 
     // ---- stat tiles ----
     const leftover = plan.spend - act.spend;

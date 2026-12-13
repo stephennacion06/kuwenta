@@ -2,6 +2,7 @@
 // amount here is fictional.
 import { categoriesFromHeaders } from '../categories.js';
 import { assignIds } from '../matcher.js';
+import { HAND_SOURCE } from '../wallets.js';
 
 const HEADERS = [
   '📅 Pay Period', '💰 Salary / Income', '🔒 Cash Needed', '💳 Electricity', '💳 Groceries', '💳 Pet Food',
@@ -19,7 +20,8 @@ function periods() {
   return out;
 }
 
-const T = (date, account, description, amount, flow, category = '', matchId = '', by = '') => ({ date, account, description, amount, flow, category, matchId, by, note: '', ref: '', source: 'demo data' });
+const T = (date, account, description, amount, flow, category = '', matchId = '', by = '') => ({ date, time: '', account, description, amount, flow, category, matchId, by, note: '', ref: '', source: 'demo data' });
+const byHand = (t) => ({ ...t, source: HAND_SOURCE });
 
 export function makeDemo() {
   const categories = categoriesFromHeaders(HEADERS.map((text) => ({ text })));
@@ -32,6 +34,7 @@ export function makeDemo() {
     { name: 'BDO Card', type: 'Credit card', parser: 'bdo', notes: 'paying down' },
     { name: 'Metrobank Card', type: 'Credit card', parser: 'metrobank', notes: 'paying down' },
     { name: 'Cash', type: 'Cash', parser: 'manual', notes: '' },
+    { name: 'BDO Savings', type: 'Bank', parser: 'manual', notes: '' },
   ];
 
   const g = 'GCash', ub = 'UnionBank Card', bdo = 'BDO Card', mb = 'Metrobank Card';
@@ -62,19 +65,31 @@ export function makeDemo() {
     T('2026-11-29', ub, 'LAZADA PH', 1299, 'Out', 'Allowance', '', 'you'),
     T('2026-11-30', g, 'Received GCash from 0998***1100', 4000, 'In'),
     T('2026-12-01', g, 'Cash-in from UnionBank savings', 15000, 'In', 'Transfer (own accounts)', '', 'you'),
+    byHand(T('2026-12-02', 'Cash', 'Market', 420, 'Out', 'Groceries', '', 'you')),
     T('2026-12-02', ub, 'GRAB FOOD MANILA', 512, 'Out'),
     T('2026-12-03', g, 'Payment to MERALCO', 3198.2, 'Out'),
     T('2026-12-04', ub, 'S&R MEMBERSHIP SHOPPING', 7104.85, 'Out'),
+    T('2026-12-04', g, 'ATM Withdrawal', 1518, 'Out'),
     T('2026-12-05', g, 'Payment to SM SUPERMARKET', 2987.1, 'Out'),
     T('2026-12-06', g, 'Send Money to 0917***4521', 5000, 'Out'),
     T('2026-12-07', ub, 'NETFLIX.COM', 549, 'Out'),
     T('2026-12-08', g, 'GGives payment', 1450, 'Out'),
+    T('2026-12-09', g, 'Transfer to BDO account', 2500, 'Out'),
     T('2026-12-09', ub, 'ANGKAS', 186, 'Out'),
     T('2026-12-10', g, 'Payment to JOLLIBEE', 389, 'Out'),
     T('2026-12-11', g, 'Received GCash from 0927***8812', 1200, 'In'),
   ];
   assignIds(transactions);
   transactions.forEach((t, i) => { t.row = i + 2; });
+
+  // GCash, cash and bank were counted on Nov 30; cash again on Dec 3, ₱130 short.
+  const check = (date, time, account, amount, note = '') => ({ id: `Cdemo${account}${date}`, date, time, account, amount, note });
+  const checks = [
+    check('2026-11-30', '18:00', g, 6240.5),
+    check('2026-11-30', '18:00', 'Cash', 1850),
+    check('2026-11-30', '18:00', 'BDO Savings', 4000),
+    check('2026-12-03', '20:15', 'Cash', 1300),
+  ];
 
   const rules = [
     { text: 'MERALCO', type: 'contains', account: '', flow: 'Out', category: 'Electricity', rename: '', enabled: true, created: '2026-11-02', notes: '' },
@@ -86,11 +101,13 @@ export function makeDemo() {
 
   return {
     title: 'Demo budget (fictional data)',
-    settings: { cutoff: 15, planTab: 'Demo Plan', actualsTab: 'Demo Plan Actuals', headerRow: 1, schemaVersion: 1, apos: "'" },
+    settings: { cutoff: 15, planTab: 'Demo Plan', actualsTab: 'Demo Plan Actuals', headerRow: 1, apos: "'" },
     accounts,
     categories,
     rules,
     transactions,
+    checks,
     plan,
+    planHeader: HEADERS,
   };
 }

@@ -2,7 +2,7 @@
 // emailed as a password-protected PDF). Layout: Date and Time | Description | Reference No. |
 // Debit | Credit | Balance. Money direction comes from the Debit/Credit column positions and is
 // cross-checked against the running balance.
-import { isoFromParts, round2 } from '../util.js';
+import { isoFromParts, round2, momentOf } from '../util.js';
 import { parseDateAt, splitTail, cellsOf, amountCells, cleanDesc } from './common.js';
 
 export const isGCash = (text) => /g\s?cash/i.test(text) && /(transaction\s+history|reference\s*(no|number|#)|ref\.?\s*no)/i.test(text);
@@ -65,10 +65,11 @@ export function parseGCash(doc) {
     const { desc, amounts, ref } = splitTail(text.slice(d.len));
     if (!amounts.length) { skipped.push(text); continue; }
 
-    // Where did each amount sit? Match amount cells (by x) to the header columns.
+    // Where did each amount sit? Match amount cells (by x) to the header columns. Pasted text
+    // has no positions, so there the running balance tells which way the money went.
     let debit = null, credit = null, balance = null;
     const xs = amountCells(line);
-    if (cols && xs.length === amounts.length) {
+    if (cols && line.items && xs.length === amounts.length) {
       xs.forEach((a, i) => {
         const options = [['debit', cols.debit], ['credit', cols.credit], ['balance', cols.balance]].filter(([, x]) => x != null);
         options.sort((p, q) => Math.abs(a.xc - p[1]) - Math.abs(a.xc - q[1]));
@@ -82,6 +83,7 @@ export function parseGCash(doc) {
     const amount = debit ?? credit ?? (amounts.length >= 2 ? amounts[amounts.length - 2].value : amounts[0].value);
     const row = {
       date: isoFromParts(d.y, d.m, d.d),
+      time: d.time,
       description: cleanDesc(desc),
       amount: round2(amount),
       flow: debit != null ? 'Out' : credit != null ? 'In' : null,
@@ -94,7 +96,7 @@ export function parseGCash(doc) {
   }
 
   // Fill in direction from the running balance where the columns didn't tell us.
-  const chronological = rows.length > 1 && rows[0].date > rows[rows.length - 1].date ? [...rows].reverse() : rows;
+  const chronological = rows.length > 1 && momentOf(rows[0]) > momentOf(rows[rows.length - 1]) ? [...rows].reverse() : rows;
   let prev = meta.startBalance;
   for (const r of chronological) {
     if (r.balance != null && prev != null) {
@@ -122,9 +124,14 @@ export function parseGCash(doc) {
     meta.reconciled = Math.abs(meta.totalDebit - out) < 0.011 && Math.abs(meta.totalCredit - inn) < 0.011;
   }
 
+  // What the wallet held after the newest line: as good as counting it yourself.
+  const newest = chronological[chronological.length - 1];
+  const closing = meta.endBalance ?? newest?.balance;
+  if (newest && closing != null) meta.closing = { date: newest.date, time: newest.time, amount: closing };
+
   return {
     kind: 'gcash',
-    transactions: rows.map(({ date, description, amount, flow, ref, warning, guessed }) => ({ date, description, amount, flow, ref, warning, guessed })),
+    transactions: rows.map(({ date, time, description, amount, flow, ref, warning, guessed }) => ({ date, time, description, amount, flow, ref, warning, guessed })),
     meta,
     skipped,
   };

@@ -1,10 +1,12 @@
 // Categorize: one transaction at a time. Pick a category (click it or press its key), accept
 // the suggestion with Enter, and keep "Remember" ticked so similar lines are done for you.
-import { h, clear, money, fmtDate, toast, todayISO, normDesc } from '../util.js';
+import { h, clear, money, fmtDate, toast, todayISO, normDesc, momentOf } from '../util.js';
 import { GROUP_ORDER, GROUP_LABEL } from '../categories.js';
 import { matchRule, ruleLabel, suggestFromHistory, compileRules, patternFor } from '../rules.js';
 import { isCardPaymentCredit } from '../matcher.js';
 import { labelFor } from '../budget.js';
+import { isWallet, walletsOf, isMoveId, suggestMove, asksForWallet } from '../wallets.js';
+import { newCategoryDialog, moveLine } from './parts.js';
 
 const KEYS = '1234567890qwertyiopadfghjklxcvbm'; // s = skip, z = undo, n = note, u unused
 
@@ -24,21 +26,27 @@ export function renderCategorize(root, ctx) {
   function queue() {
     const order = new Map(st.skipped.map((id, i) => [id, i]));
     const todo = data().transactions.filter((t) => !t.category);
-    const byDate = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.row || 0) - (b.row || 0));
+    const byDate = (a, b) => momentOf(a) - momentOf(b) || (a.row || 0) - (b.row || 0);
     return [
       ...todo.filter((t) => !order.has(t.id)).sort(byDate),
       ...todo.filter((t) => order.has(t.id)).sort((a, b) => order.get(a.id) - order.get(b.id)),
     ];
   }
 
+  // What to do with a line: { category, why }, or { wallet, why } for a move between wallets.
   function suggestion(t) {
     const acct = data().accounts.find((a) => a.name === t.account);
     if (acct && /card/i.test(acct.type) && isCardPaymentCredit(t) && hasCat('Card Payment')) {
       return { category: 'Card Payment', why: 'A payment to this card. The money that paid it (e.g. from GCash) carries the budget category, so this side is not counted twice.' };
     }
     const rule = matchRule(t, ctx.compiled);
-    if (rule) return { category: rule.category, why: `Your rule ${ruleLabel(rule)}` };
-    const hist = suggestFromHistory(t, data().transactions);
+    if (rule && !asksForWallet(t, rule.category, data())) return { category: rule.category, why: `Your rule ${ruleLabel(rule)}` };
+    const move = suggestMove(t, data());
+    if (move && !(move.early && move.cash)) {
+      const note = !move.early ? '' : move.first ? ` It was before your first ${move.wallet} count, so that balance stays the same.` : ` ${move.wallet} has not been counted yet.`;
+      return { wallet: move.wallet, why: `${move.why}.${note} Moving your own money is not spending.` };
+    }
+    const hist = suggestFromHistory(t, data().transactions.filter((o) => !isMoveId(o.matchId)));
     if (hist && hasCat(hist.category)) return { category: hist.category, why: `Like “${hist.example.description}” on ${fmtDate(hist.example.date)}` };
     return null;
   }
@@ -53,6 +61,33 @@ export function renderCategorize(root, ctx) {
       byGroup.get(c.group).push(c);
     }
     return [...byGroup].filter(([, list]) => list.length);
+  }
+
+  const accept = () => (sug.wallet ? chooseMove(sug.wallet) : choose(sug.category));
+
+  // The money went to (or came from) another of your wallets: that wallet gets the other side.
+  async function chooseMove(wallet) {
+    if (!current || busy) return;
+    busy = true;
+    const t = current;
+    const entry = { id: t.id, prev: { category: t.category, note: t.note, by: t.by }, auto: [], rule: null, replacedRule: null, moved: true };
+    const note = noteInput ? noteInput.value.trim() : t.note;
+    try {
+      if (await moveLine(ctx, t, wallet)) {
+        if (note !== (t.note || '')) { t.note = note; ctx.queueUpdate({ id: t.id, note }); }
+        st.skipped = st.skipped.filter((id) => id !== t.id);
+        st.history.push(entry);
+        st.done += 1;
+      }
+    } catch (e) { ctx.onError(e, 'Could not save the move'); }
+    busy = false;
+    draw();
+  }
+
+  async function addCategory() {
+    if (!current || busy) return;
+    const name = await newCategoryDialog(ctx, { flow: current.flow });
+    if (name) choose(name);
   }
 
   async function choose(category) {
@@ -93,7 +128,7 @@ export function renderCategorize(root, ctx) {
         }
         const compiled = compileRules([rule]);
         for (const other of data().transactions) {
-          if (other.category || other === t || !matchRule(other, compiled)) continue;
+          if (other.category || other === t || !matchRule(other, compiled) || asksForWallet(other, category, data())) continue;
           entry.auto.push({ id: other.id, prev: { category: other.category, by: other.by } });
           other.category = category;
           other.by = `rule ${ruleLabel(rule)}`;
@@ -116,6 +151,9 @@ export function renderCategorize(root, ctx) {
     busy = true;
     const byId = new Map(data().transactions.map((t) => [t.id, t]));
     const t = byId.get(entry.id);
+    if (t && entry.moved) {
+      try { await ctx.unlinkMove(t); } catch (e) { ctx.onError(e, 'Could not undo the move'); st.history.push(entry); busy = false; return; }
+    }
     if (t) {
       Object.assign(t, entry.prev);
       ctx.queueUpdate({ id: t.id, category: entry.prev.category || '', note: entry.prev.note || '', by: entry.prev.by || '' });
@@ -190,7 +228,8 @@ export function renderCategorize(root, ctx) {
     noteInput = h('input', { class: 'input', value: t.note || '', placeholder: 'Note (optional)', 'aria-label': 'Note', style: { flex: '1 1 260px' } });
 
     let k = 0;
-    const groups = orderedCategories(t).map(([group, list]) => h('div', { class: 'cat-group' },
+    const ordered = orderedCategories(t);
+    const groups = ordered.map(([group, list]) => h('div', { class: 'cat-group' },
       h('h4', null, GROUP_LABEL[group] || group),
       h('div', { class: 'chips' }, list.map((c) => {
         const key = KEYS[k++];
@@ -198,6 +237,22 @@ export function renderCategorize(root, ctx) {
         return h('button', { class: ['chip', sug?.category === c.name ? 'suggested' : ''], 'aria-label': key ? `${c.name} (key ${key.toUpperCase()})` : c.name, title: c.notes || null, onclick: () => choose(c.name) },
           key ? h('kbd', null, key.toUpperCase()) : null, c.name);
       }))));
+
+    // Wallets this line may have moved money to or from.
+    const account = data().accounts.find((a) => a.name === t.account);
+    const others = isWallet(account) ? walletsOf(data()).filter((a) => a !== account) : [];
+    if (others.length) {
+      groups.splice(ordered.findIndex(([group]) => group === 'Not spending') + 1 || groups.length, 0, h('div', { class: 'cat-group' },
+        h('h4', null, t.flow === 'Out' ? '↔ Moved to my own wallet' : '↔ Came from my own wallet'),
+        h('div', { class: 'chips' }, others.map((a) => h('button', { class: ['chip', sug?.wallet === a.name ? 'suggested' : ''], onclick: () => chooseMove(a.name) }, a.name)))));
+    }
+    // Cash taken out before cash was first counted is long spent: say what it went to instead.
+    const move = sug?.wallet ? null : suggestMove(t, data());
+    const example = data().categories.find((c) => c.kind === 'Expense' && /allowance/i.test(c.name))?.name;
+    const cashHint = move?.cash && move.early ? h('p', { class: 'small', style: { margin: '.6rem 0 0' } },
+      `Cash taken out. Pick what you spent it on${example ? `, for example ${example}` : ''}, so it counts in your budget. `,
+      move.first ? `It was before your first cash count on ${fmtDate(move.first.date)}, so your cash now stays the same.`
+        : [h('a', { href: '#/wallets' }, 'Count your cash'), ' to keep track of it from here on.']) : null;
 
     const pairNote = t.matchId ? data().transactions.find((o) => o.matchId === t.matchId && o !== t) : null;
     wrap.append(h('section', { class: 'card cz-card', style: { marginTop: '1rem' } },
@@ -212,31 +267,36 @@ export function renderCategorize(root, ctx) {
         h('span', { class: 'muted small', style: { fontWeight: 400, marginLeft: '.5rem', letterSpacing: 0 } }, t.flow === 'In' ? 'money in' : 'money out')),
       pairNote ? h('p', { class: 'muted small' }, `Matched with ${pairNote.account}, ${fmtDate(pairNote.date)}: ${pairNote.description}`) : null,
       sug ? h('div', { class: 'suggest' },
-        h('span', null, 'Suggested: ', h('b', null, sug.category)),
+        h('span', null, 'Suggested: ', h('b', null, sug.wallet ? `${t.flow === 'Out' ? 'Moved to' : 'Came from'} ${sug.wallet}` : sug.category)),
         h('span', { class: 'muted small', style: { flex: '1 1 200px' } }, sug.why),
-        h('button', { class: 'btn primary small', onclick: () => choose(sug.category) }, 'Use it ', h('kbd', null, 'Enter'))) : null,
-      h('div', { class: 'cat-groups' }, groups),
+        h('button', { class: 'btn primary small', onclick: accept }, 'Use it ', h('kbd', null, 'Enter'))) : null,
+      cashHint,
+      h('div', { class: 'cat-groups' }, groups,
+        h('div', { class: 'cat-group' }, h('div', { class: 'chips' },
+          h('button', { class: 'chip add', onclick: addCategory }, h('kbd', null, '+'), 'New category')))),
       h('div', { class: 'remember' },
         h('label', { class: 'check' }, rememberBox, h('span', null, 'Remember: next time a description contains')),
         h('div', { class: 'row' }, patternInput,
           h('label', { class: 'check small' }, h('input', { type: 'checkbox', checked: st.onlyAccount, onchange: (e) => { st.onlyAccount = e.target.checked; } }), `only on ${t.account}`)),
         patternHint,
-        h('p', { class: 'muted small', style: { margin: 0 } }, `…use the same category (for money ${t.flow === 'In' ? 'in' : 'out'}). It also fills matching lines still in this queue.`)),
+        h('p', { class: 'muted small', style: { margin: 0 } }, `…use the same category (for money ${t.flow === 'In' ? 'in' : 'out'}). It also fills matching lines still in this queue.${others.length ? ' Moves between your own wallets need no rule: the same wallet is suggested next time.' : ''}`)),
       h('div', { class: 'row', style: { marginTop: '.9rem' } }, noteInput,
         h('span', { class: 'spacer' }),
         h('button', { class: 'btn', onclick: skip }, 'Skip ', h('kbd', null, 'S')))));
     checkPattern();
+    if (wrap.querySelector('.cz-desc').getBoundingClientRect().top < 60) window.scrollTo({ top: 0 }); // under the top bar
   }
 
   function onKey(e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable || document.querySelector('dialog[open]')) {
-      if (e.key === 'Enter' && e.target === noteInput && sug) { e.preventDefault(); choose(sug.category); }
+      if (e.key === 'Enter' && e.target === noteInput && sug) { e.preventDefault(); accept(); }
       return;
     }
     const key = e.key.toLowerCase();
-    if (e.key === 'Enter' && sug && (tag !== 'BUTTON' && tag !== 'A')) { e.preventDefault(); choose(sug.category); return; }
+    if (e.key === 'Enter' && sug && (tag !== 'BUTTON' && tag !== 'A')) { e.preventDefault(); accept(); return; }
+    if (key === '+' || key === '=') { e.preventDefault(); addCategory(); return; }
     if (key === 's') { e.preventDefault(); skip(); return; }
     if (key === 'z') { e.preventDefault(); undo(); return; }
     if (key === 'n') { e.preventDefault(); noteInput?.focus(); return; }

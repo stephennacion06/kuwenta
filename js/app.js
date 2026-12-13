@@ -1,14 +1,16 @@
 // Kuwenta app shell: picks the data store (demo or your Google Sheet), routes between
 // views, and batches writes back to the sheet.
 import { CONFIG } from './config.js';
-import { h, $, $$, clear, toast, debounce } from './util.js';
+import { h, $, $$, clear, toast, debounce, momentOf } from './util.js';
 import * as auth from './google/auth.js';
-import { GoogleStore } from './google/store.js';
+import { GoogleStore, parsePlanValues } from './google/store.js';
 import { DemoStore } from './demo/store.js';
 import { compileRules } from './rules.js';
+import { otherSideRows, sidesOf } from './wallets.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderImport } from './views/import.js';
 import { renderCategorize } from './views/categorize.js';
+import { renderWallets } from './views/wallets.js';
 import { renderTransactions } from './views/transactions.js';
 import { renderRules } from './views/rules.js';
 import { renderSettings } from './views/settings.js';
@@ -43,7 +45,7 @@ const writer = (() => {
   let queue = new Map();
   let inflight = null;
   async function flush() {
-    if (inflight) await inflight;
+    while (inflight) await inflight;
     if (!queue.size) return;
     const batch = [...queue.values()];
     queue = new Map();
@@ -66,9 +68,28 @@ const writer = (() => {
       saveStatus('Saving…');
       later();
     },
-    flush: () => { later.flush(); return inflight || Promise.resolve(); },
+    flush: () => later.flush(),
+    forget: (ids) => ids.forEach((id) => queue.delete(id)),
     pending: () => queue.size > 0 || Boolean(inflight),
   };
+})();
+
+// A new category needs its own column in the formula tabs. That is done a moment later, so
+// adding several in a row rebuilds once and you can carry on meanwhile.
+const rebuild = (() => {
+  let waiting = false;
+  const later = debounce(async () => {
+    saveStatus('Updating the sheet…');
+    try {
+      await app.store.rebuild({ keepPeriod: true });
+      saveStatus('Saved');
+    } catch (e) {
+      saveStatus('');
+      onError(e, 'The category is saved, but its column could not be added (Settings → Rebuild formulas tries again)');
+    }
+    waiting = false;
+  }, 1500);
+  return { soon() { waiting = true; later(); }, pending: () => waiting };
 })();
 
 function onError(e, prefix = '') {
@@ -199,14 +220,65 @@ const ctx = {
     app.compiled = compileRules(rules);
   },
   async importTransactions(newTxns, existingUpdates = []) {
-    await app.store.appendTransactions(newTxns);
+    saveStatus('Saving…');
+    try { await app.store.appendTransactions(newTxns); } catch (e) { saveStatus('Not saved'); throw e; }
     app.data.transactions.push(...newTxns);
     if (existingUpdates.length) {
       await app.store.updateTransactions(existingUpdates);
       const byId = new Map(app.data.transactions.map((t) => [t.id, t]));
       for (const u of existingUpdates) Object.assign(byId.get(u.id) || {}, u);
     }
+    if (!writer.pending()) saveStatus('Saved');
     updateBadge();
+  },
+  async removeTransactions(ids) {
+    if (!ids.length) return;
+    writer.forget(ids);
+    await app.store.removeTransactions(ids);
+    app.data.transactions = app.data.transactions.filter((t) => !ids.includes(t.id));
+    updateBadge();
+  },
+  // A statement line that moved money to (or from) another of your wallets: adds the other side
+  // there. `other` is the amount on that wallet when a fee was taken.
+  async linkMove(t, wallet, other) {
+    const rows = otherSideRows(t, wallet, { other, categories: app.data.categories });
+    const known = new Set(app.data.transactions.map((x) => x.id));
+    await ctx.importTransactions(rows.filter((r) => !known.has(r.id)));
+    const change = { category: rows[0].category, matchId: rows[0].matchId, by: 'you' };
+    Object.assign(t, change);
+    ctx.queueUpdate({ id: t.id, ...change });
+  },
+  async unlinkMove(t) {
+    await ctx.removeTransactions(sidesOf(t, app.data.transactions).map((r) => r.id));
+    t.matchId = '';
+    ctx.queueUpdate({ id: t.id, matchId: '' });
+  },
+  async addChecks(checks) {
+    // Counting again within the same minute corrects the first count.
+    const redone = app.data.checks.filter((c) => !/^K\d+$/.test(c.id) && checks.some((n) => n.account === c.account && momentOf(n) === momentOf(c)));
+    await app.store.addChecks(checks);
+    app.data.checks.push(...checks);
+    if (redone.length) await ctx.removeChecks(redone.map((c) => c.id));
+  },
+  async removeChecks(ids) {
+    await app.store.removeChecks(ids);
+    app.data.checks = app.data.checks.filter((c) => !ids.includes(c.id));
+  },
+  async addAccount(account) {
+    await app.store.addAccount(account);
+    app.data.accounts.push(account);
+  },
+  async addCategory(category) {
+    await app.store.addCategory(category);
+    app.data.categories.push(category);
+    const { plan, settings, categories } = app.data;
+    if (category.planHeader && plan.values) app.data.plan = parsePlanValues(plan.values, settings.headerRow, categories);
+    if (category.kind !== 'Transfer') rebuild.soon(); // transfers have no column
+  },
+  async rebuildSheet() {
+    await writer.flush();
+    await app.store.rebuild();
+    await reload();
   },
 };
 
@@ -221,7 +293,7 @@ function updateBadge() {
 
 function route() {
   const r = (location.hash.replace(/^#\/?/, '') || 'dashboard').split(/[?&]/)[0];
-  return ['dashboard', 'import', 'categorize', 'transactions', 'rules', 'settings'].includes(r) ? r : 'dashboard';
+  return ['dashboard', 'import', 'categorize', 'wallets', 'transactions', 'rules', 'settings'].includes(r) ? r : 'dashboard';
 }
 
 let lastRoute = null;
@@ -231,6 +303,8 @@ function render() {
   const r = route();
   if (r !== lastRoute) { window.scrollTo(0, 0); lastRoute = r; }
   $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === r));
+  const nav = $('#nav'), here = $('#nav a.active'); // on a phone the menu scrolls sideways
+  nav.scrollLeft += here.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - here.offsetWidth) / 2;
   document.body.classList.toggle('readonly', app.status === 'ready' && !app.canWrite);
   const pill = $('#mode-pill');
   pill.textContent = app.mode === 'demo' ? 'Demo data' : app.data ? (app.canWrite ? 'Your sheet' : 'View only') : 'Not connected';
@@ -256,7 +330,7 @@ function render() {
     return;
   }
   if (!app.data) return;
-  const views = { dashboard: renderDashboard, import: renderImport, categorize: renderCategorize, transactions: renderTransactions, rules: renderRules };
+  const views = { dashboard: renderDashboard, import: renderImport, categorize: renderCategorize, wallets: renderWallets, transactions: renderTransactions, rules: renderRules };
   if (!app.canWrite && (r === 'import' || r === 'categorize')) {
     root.append(h('div', { class: 'card' }, h('h2', null, 'View only'), h('p', { class: 'muted' }, 'Importing and categorizing need edit access to the sheet.')));
     return;
@@ -280,7 +354,7 @@ function signInCard() {
 
 window.addEventListener('hashchange', render);
 window.addEventListener('beforeunload', (e) => {
-  if (writer.pending()) { writer.flush(); e.preventDefault(); e.returnValue = ''; }
+  if (writer.pending() || rebuild.pending()) { writer.flush(); e.preventDefault(); e.returnValue = ''; }
 });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') writer.flush(); });
 

@@ -1,6 +1,6 @@
 // Shared statement-parsing helpers: dates, amounts, and "cells" (text runs grouped by
 // horizontal position, so we can tell the Debit column from the Credit column).
-import { isoFromParts, validISO } from '../util.js';
+import { isoFromParts, validISO, pad2 } from '../util.js';
 
 const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
 const MON_RE = '(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)';
@@ -19,7 +19,19 @@ const AT_START = [
   { re: /^(\d{1,2})[/-](\d{1,2})(?![\d/-])/, f: (m) => [null, Number(m[1]), Number(m[2])] },
 ];
 
-// Parses a date at the very start of `text`. Returns { y|null, m, d, len } or null.
+// The time that may follow a date, as "HH:MM" (or '').
+const CLOCK = /(\d{1,2}):(\d{2})(?::\d{2})?(?:\s?([AaPp])\.?[Mm]\.?)?$/;
+function clockIn(text) {
+  const m = CLOCK.exec(text);
+  if (!m) return '';
+  const half = (m[3] || '').toLowerCase();
+  let hour = Number(m[1]);
+  if (half === 'p' && hour < 12) hour += 12;
+  if (half === 'a' && hour === 12) hour = 0;
+  return hour < 24 && Number(m[2]) < 60 ? `${pad2(hour)}:${m[2]}` : '';
+}
+
+// Parses a date at the very start of `text`. Returns { y|null, m, d, time, len } or null.
 export function parseDateAt(text) {
   const str = String(text || '');
   const lead = str.length - str.trimStart().length;
@@ -30,7 +42,7 @@ export function parseDateAt(text) {
     const [y, mo, d] = f(m);
     if (!mo || !(mo >= 1 && mo <= 12 && d >= 1 && d <= 31)) continue;
     if (y != null && !validISO(y, mo, d)) continue;
-    return { y, m: mo, d, len: lead + m[0].length };
+    return { y, m: mo, d, time: clockIn(m[0]), len: lead + m[0].length };
   }
   return null;
 }
