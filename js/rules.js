@@ -65,16 +65,20 @@ export function merchantKey(desc) {
   return words.slice(0, 4).join(' ');
 }
 
-// A "contains" pattern for a new rule: the merchant key, shortened until it really occurs in
-// the description (merchantKey drops words such as city names from the middle).
+// A "contains" pattern for a new rule: the words of the merchant key as far as they stand next to
+// each other in the description (with a short number, as in 7 ELEVEN). Never only words like
+// PAYMENT TO: such a rule would match everyone, so the start of the description is used then.
 export function patternFor(desc) {
-  const d = normDesc(desc);
-  const words = merchantKey(desc).split(' ').filter(Boolean);
-  for (let n = words.length; n > 0; n--) {
-    const cand = words.slice(0, n).join(' ');
-    if (d.includes(cand)) return cand;
+  const all = normDesc(desc).split(' ');
+  let first = -1, last = -1;
+  for (const w of merchantKey(desc).split(' ')) {
+    const at = all.indexOf(w, last + 1);
+    if (at < 0 || (last >= 0 && !all.slice(last + 1, at).every((x) => /^\d{1,3}$/.test(x)))) break;
+    if (first < 0) first = at;
+    last = at;
   }
-  return d.split(' ').slice(0, 3).join(' ');
+  const run = first < 0 ? [] : all.slice(first, last + 1);
+  return (run.some((w) => !GENERIC.has(w)) ? run : all.slice(0, 5)).join(' ');
 }
 
 // Similar-transaction suggestion ("last time this merchant was Grocery").
@@ -83,6 +87,8 @@ export function suggestFromHistory(txn, history) {
   if (!key) return null;
   // Only words that say who it was with count ("RECEIVED GCASH FROM" says nothing).
   const keyWords = key.split(' ').filter((w) => !GENERIC.has(w));
+  // Money to a person: the same two numbers, or it is someone else (your own number is in all).
+  const person = keyWords.every((w) => /^\d+$/.test(w));
   const tally = new Map();
   for (const t of history) {
     if (!t.category || t === txn) continue;
@@ -90,7 +96,8 @@ export function suggestFromHistory(txn, history) {
     if (!k2) continue;
     let score;
     if (k2 === key) score = 3;
-    else if (keyWords.length && (k2.startsWith(`${key} `) || key.startsWith(`${k2} `))) score = 2;
+    else if (person) continue;
+    else if (k2.startsWith(`${key} `) || key.startsWith(`${k2} `)) score = 2;
     else {
       const other = new Set(k2.split(' ').filter((w) => !GENERIC.has(w)));
       const shared = keyWords.filter((w) => other.has(w)).length;

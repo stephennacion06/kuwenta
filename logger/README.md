@@ -14,9 +14,9 @@ GCash or bank alert → automation app on your phone → this script, in your Go
 Importing your statements stays the final check. Lines your phone logged are recognised and
 corrected (a fee the alert left out, for example), never added twice.
 
-**Status:** tested with sample alerts and a stand-in for Google's services, not yet in a real
-sheet or with a real phone. The GCash wording comes from text messages it has sent before; the
-card wording is a guess. Compare the first week with your statement.
+**Status:** tested with sample alerts, and it runs in a real sheet with its address switched on.
+Not yet used with a real phone. The GCash wording comes from text messages it has sent before;
+the card wording is a guess. Compare the first week with your statement.
 
 ## What you need
 
@@ -35,11 +35,14 @@ card wording is a guess. Compare the first week with your statement.
    not yours, change it in the sheet under *File → Settings*.
 5. Choose `tryIt` and run it. The log shows an example answer. Nothing is added.
 6. *Deploy → New deployment → Web app*. Execute as **Me**, who has access **Anyone**, *Deploy*.
-   Copy the **Web app URL** (it ends in `/exec`).
+   Copy the **Web app URL** (it ends in `/exec`). Open it in a browser: it should say that the
+   logger is on and can reach your sheet.
 7. *Project Settings → Script properties*: copy the value of **KEY**.
 
 “Anyone” means that anyone can call the address. Without the key it does nothing and tells
-nothing. Treat the key like a password: don't share it and don't put it on GitHub.
+nothing. Treat the key like a password: don't share it and don't put it on GitHub. People you
+share the sheet with can open the script too, even if they can only view the sheet, so assume
+that they can see the key.
 
 ## 2. Set up your phone
 
@@ -85,8 +88,10 @@ out again.
 - Money in or out with an amount in pesos becomes one line in *Transactions*, filed by your own
   rules. The transfer fee is included, as on the statement.
 - Without a matching rule the line waits on the **Categorize** page. The answer then shows what
-  would be left if it is like last time.
-- One-time codes, reminders, failed payments, adverts and messages with links are ignored.
+  would be left if it is like last time. Payments without a category are not in any budget yet,
+  so the answer also says how many of those there are.
+- One-time codes, reminders, failed payments, adverts and messages with links are ignored
+  (GCash's own link under a payment is fine).
 - The same alert twice, or a text message about a payment the app already reported, counts once.
 - A purchase in another currency is not logged. The amount in pesos comes with your statement.
 - The alert itself is not kept. The sheet gets the date, shop or number, amount and reference.

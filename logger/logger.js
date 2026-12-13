@@ -49,8 +49,15 @@ function doPost(e) {
   return ContentService.createTextOutput(reply);
 }
 
+// Open the address in a browser to see if it works. It shows nothing from your sheet.
 function doGet() {
-  return ContentService.createTextOutput('The Kuwenta logger is on.');
+  let state = 'It can reach your sheet.';
+  try {
+    if (!openBook_().getSheetByName('Transactions')) state = 'But your sheet has no Transactions tab.';
+  } catch (err) {
+    state = `But it cannot reach your sheet. ${err.message}`;
+  }
+  return ContentService.createTextOutput(`The Kuwenta logger is on. ${state}`);
 }
 
 function readRequest_(raw) {
@@ -339,7 +346,7 @@ function isRepeat_(t, o) {
 }
 
 // Fills in the category from your rules. Without one the line waits on the Categorize page, and
-// the category you chose last time for the same shop or person is returned as a guess.
+// what that page will suggest, from what you chose for the same shop or person, is returned.
 function fileIt_(t, data) {
   const rule = matchRule_(t, compileRules_(data.rules));
   const kindOf = (name) => (data.categories.find((c) => c.name === name) || {}).kind;
@@ -354,10 +361,7 @@ function fileIt_(t, data) {
     t.by = 'card payment alert';
     return '';
   }
-  if (rule) return '';
-  const key = merchantKey_(t.description);
-  const before = data.transactions.filter((o) => o.category && o.flow === t.flow && merchantKey_(o.description) === key);
-  return before.length ? before[before.length - 1].category : '';
+  return rule ? '' : suggest_(t, data.transactions.filter((o) => !/^W/.test(o.matchId)));
 }
 
 // Money that went to another of your own wallets: the app asks which one, so the line waits.
@@ -371,9 +375,18 @@ function asksForWallet_(t, accounts) {
 
 function answer_(t, read, guess, data) {
   const who = read.payee || (read.number ? `…${read.number.slice(-4)}` : t.description);
-  const first = `${t.flow === 'In' ? '+' : ''}${peso_(t.amount, true)} · ${who}`;
-  if (t.category) return `${first}\n${budgetLine_(t, t.category, data)}`;
-  return `${first}\n${guess ? `Like last time? ${budgetLine_(t, guess, data)}. ` : ''}Choose its category in Kuwenta.`;
+  const lines = [`${t.flow === 'In' ? '+' : ''}${peso_(t.amount, true)} · ${who}`];
+  if (t.category) lines.push(budgetLine_(t, t.category, data));
+  else lines.push(`${guess ? `Like last time? ${budgetLine_(t, guess, data)}. ` : ''}Choose its category in Kuwenta.`);
+  if (t.flow === 'Out') lines.push(notCounted_(t, data));
+  return lines.filter(Boolean).join('\n');
+}
+
+// Earlier payments of this half-month that still have no category are in none of the budgets.
+function notCounted_(t, data) {
+  const half = halfOf_(t.date, data.cutoff).key;
+  const open = data.transactions.filter((o) => !o.category && o.flow === 'Out' && o.date && halfOf_(o.date, data.cutoff).key === half);
+  return open.length ? `Not counted yet: ${peso_(open.reduce((sum, o) => sum + o.amount, 0))} in ${open.length} payment${open.length === 1 ? '' : 's'} without a category.` : '';
 }
 
 function budgetLine_(t, name, data) {
@@ -463,7 +476,7 @@ function loadBook_(book, now) {
     plan: planTab && book.getSheetByName(planTab) ? rows(planTab, Number(setting(5)) || 1) : [],
     transactions: tx.slice(1).filter((r) => text_(r[0]) && text_(r[3])).map((r) => Object.assign(dateOf_(r[0], now, zone), {
       account: text_(r[1]), description: text_(r[2]), amount: Math.abs(Number(r[3]) || 0), flow: /^in/i.test(text_(r[4])) ? 'In' : 'Out',
-      category: text_(r[5]), ref: text_(r[7]), id: text_(r[9]), source: text_(r[10]),
+      category: text_(r[5]), ref: text_(r[7]), matchId: text_(r[8]), id: text_(r[9]), source: text_(r[10]),
     })),
   };
 }
@@ -593,4 +606,31 @@ function merchantKey_(desc) { // rules.js
   const words = all.filter((w) => !/^[\d./-]+$/.test(w)).filter((w) => w.length > 1 || w === '&');
   if (words.length && words.every((w) => GENERIC.has(w))) return all.filter((w) => w.length > 1).slice(0, 5).join(' ');
   return words.slice(0, 4).join(' ');
+}
+
+function suggest_(t, history) { // rules.js, suggestFromHistory
+  const key = merchantKey_(t.description);
+  const named = (k) => k.split(' ').filter((w) => w && !GENERIC.has(w));
+  const words = named(key);
+  if (!key) return '';
+  const person = words.every((w) => /^\d+$/.test(w));
+  const tally = {};
+  history.forEach((o) => {
+    const other = o.category ? merchantKey_(o.description) : '';
+    if (!other) return;
+    let score;
+    if (other === key) score = 3;
+    else if (person) return;
+    else if (other.startsWith(`${key} `) || key.startsWith(`${other} `)) score = 2;
+    else {
+      const theirs = new Set(named(other));
+      const shared = words.filter((w) => theirs.has(w)).length;
+      if (!shared) return;
+      score = (shared / Math.max(words.length, theirs.size)) * 2;
+    }
+    if (o.flow !== t.flow) score -= 1.5;
+    if (o.account === t.account) score += 0.25;
+    if (score >= 1.2) tally[o.category] = (tally[o.category] || 0) + score;
+  });
+  return Object.keys(tally).reduce((best, c) => (!best || tally[c] > tally[best] ? c : best), '');
 }

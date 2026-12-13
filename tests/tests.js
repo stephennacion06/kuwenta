@@ -73,6 +73,13 @@ eq(patternFor('Send Money to 0917***4521'), 'SEND MONEY TO 0917 4521', 'transfer
   ];
   eq(suggestFromHistory({ description: 'Received GCash from 0998***1100', flow: 'In', account: 'GCash' }, hist), null, 'generic words alone suggest nothing');
   eq(suggestFromHistory({ description: 'Payment to SM SUPERMARKET', flow: 'Out', account: 'GCash' }, hist)?.category, 'Groceries', 'same merchant suggests its category');
+  const sent = { flow: 'Out', account: 'GCash', date: '2026-11-07' };
+  const people = [{ ...sent, description: 'Transfer from 09170004521 to 09180002201', category: 'Family' }, { ...sent, description: 'Payment to 7 Eleven Sample Road 2', category: 'Groceries' }];
+  eq(['Transfer from 09170004521 to 09180002201', 'Transfer from 09170004521 to 09190003302', 'Payment to 7 Eleven', 'Payment to New Cafe'].map((description) => suggestFromHistory({ ...sent, description }, people)?.category),
+    ['Family', undefined, 'Groceries', undefined], 'the same person, another person, another branch, another shop');
+  const patterns = ['Payment to 7 Eleven Sample Road 2', 'Transfer from 09170004521 to 09180002201 Payment to Sample Cafe', 'Payment to 20261213 Sample Cafe', 'Payment to The Sample Cafe', 'SAMPLE GRILL MAKATI BRANCH 12/05'];
+  eq(patterns.map(patternFor), ['PAYMENT TO 7 ELEVEN SAMPLE', 'TRANSFER FROM 09170004521 TO 09180002201', 'PAYMENT TO 20261213 SAMPLE CAFE', 'PAYMENT TO THE SAMPLE CAFE', 'SAMPLE GRILL'], 'a new rule is never only "PAYMENT TO" or "TRANSFER FROM"');
+  ok(patterns.every((d) => matchRule({ description: d, flow: 'Out' }, compileRules([{ text: patternFor(d), category: 'x' }]))), 'and always matches the line it was made from');
 }
 
 section('ids, matching and budget math');

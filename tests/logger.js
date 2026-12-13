@@ -2,7 +2,7 @@
 // services, then read back with the app's own code. Every name, number and amount is made up;
 // the GCash sentences follow text messages it has sent before, the card ones are guesses.
 // Nothing leaves the page.
-/* global doPost, doGet, setup, tryIt, normDesc_, shortHash_, merchantKey_, compileRules_, matchRule_, ruleLabel_, halfOf_, halfKey_, effect_, peso_, minutesOf_ */
+/* global doPost, doGet, setup, tryIt, normDesc_, shortHash_, merchantKey_, suggest_, compileRules_, matchRule_, ruleLabel_, halfOf_, halfKey_, effect_, peso_ */
 import { normDesc, shortHash, serialOf } from '../js/util.js';
 import { periodLabel, periodRange } from '../js/periods.js';
 import { merchantKey, compileRules, matchRule, ruleLabel, suggestFromHistory } from '../js/rules.js';
@@ -115,7 +115,7 @@ function withGoogle(book, fn, { now = NOW, props = { KEY }, cache = new Map() } 
   const at = new RealDate(now).getTime();
   const stand = {
     Date: class extends RealDate { constructor(...a) { super(...(a.length ? a : [at])); } static now() { return at; } },
-    SpreadsheetApp: { getActiveSpreadsheet: () => book, flush() {} },
+    SpreadsheetApp: { getActiveSpreadsheet: () => book, openById() { throw new Error('No permission.'); }, flush() {} },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache.get(k) ?? null, put: (k, v) => cache.set(k, v) }) },
@@ -230,6 +230,14 @@ export async function loggerTests({ ok, eq, section }) {
   eq(words.map(normDesc_), words.map(normDesc), 'cleans descriptions the same way');
   eq(words.map(shortHash_), words.map(shortHash), 'makes the same IDs');
   eq(words.map(merchantKey_), words.map(merchantKey), 'recognises the same shop');
+  const history = [
+    tx('2026-12-01', 'Payment to 7 Eleven Sample Road 2', 50, 'Out', 'Allowance'), tx('2026-12-02', 'Payment to 7 Eleven Other Street', 50, 'Out', 'Allowance'), tx('2026-12-03', 'Payment to 7 Eleven Sample Road 2', 50, 'Out', 'Groceries'),
+    tx('2026-12-03', `Transfer from ${OWN} to ${OTHER}`, 50, 'Out', 'Groceries'), tx('2026-12-04', 'SHOPEE PH', 50, 'Out', 'Allowance', { account: 'My Visa' }), tx('2026-12-05', 'Refund from Sample Air', 50, 'In', 'Salary'), tx('2026-12-06', 'Payment to Nobody', 50, 'Out', ''),
+  ];
+  const asked = ['Payment to 7 Eleven', 'Payment to 7 Eleven Sample Road 2', `Transfer from ${OWN} to ${OTHER}`, `Transfer from ${OWN} to 09190003302`, 'Payment to Shopee Philippines Inc', 'Payment to Sample Air', 'Payment to Nobody', 'Payment to New Shop', '']
+    .flatMap((description) => ['GCash', 'My Visa'].map((account) => ({ description, account, flow: 'Out' })));
+  eq(asked.map((t) => suggest_(t, history)), asked.map((t) => suggestFromHistory(t, history)?.category || ''), 'suggests what the Categorize page suggests');
+  ok(suggest_(asked[0], history) === 'Allowance' && suggest_(asked[6], history) === '', 'a shop without its branch is known, another person is not');
   const samples = [...words, 'ATM Withdrawal', 'SHOPEE PH', 'Payment to SM Sample', 'old rule'].flatMap((description) => ['GCash', 'My Visa'].flatMap((account) => ['In', 'Out'].map((flow) => ({ description, account, flow }))));
   const name = (rule, label) => (rule ? [rule.category, label(rule)] : null);
   eq(samples.map((t) => name(matchRule_(t, compileRules_(RULES)), ruleLabel_)), samples.map((t) => name(matchRule(t, compileRules(RULES)), ruleLabel)), 'applies your rules the same way');
@@ -320,10 +328,14 @@ export async function loggerTests({ ok, eq, section }) {
     eq([last(shown), planFor(await loadInApp(twice), 'Dec 1st Half ’26').byCat.get('Allowance')], ['Allowance: ₱6,200 left of ₱7,000 until Dec 15', 7000], 'reads the same plan column as the app when a name appears twice');
     eq(answers([paid('1450', 'GGives')]).map(last), ['Installment Apps: ₱2,900 paid of ₱1,450 planned until Dec 15'], 'debt payments show paid and planned');
     eq(answers([{ text: 'You have received P60,000.00 of GCash from SAMPLE COMPANY. Ref. No. 5012345678921.' }]), ['+₱60,000 · SAMPLE COMPANY\nSalary: ₱60,000 received of ₱60,000 planned until Dec 15'], 'income too');
-    eq(answers([paid('99', 'New Shop'), paid('80', 'CORNER BAKERY')]).map(last), ['Choose its category in Kuwenta.', 'Choose its category in Kuwenta.'], 'a shop without a rule waits for you');
+    eq(answers([paid('99', 'New Shop'), paid('80', 'CORNER BAKERY'), paid('50.60', 'New Shop'), paid('100', '7 Eleven')]).map(last), [
+      'Choose its category in Kuwenta.',
+      'Like last time? Groceries: ₱7,170 left of ₱8,000 until Dec 15. Choose its category in Kuwenta.\nNot counted yet: ₱99 in 1 payment without a category.',
+      'Choose its category in Kuwenta.\nNot counted yet: ₱179 in 2 payments without a category.',
+      'Allowance: ₱4,200 left of ₱5,000 until Dec 15\nNot counted yet: ₱230 in 3 payments without a category.',
+    ], 'a shop without a rule waits for you, and is not counted until then');
     eq(answers([{ text: `You have sent PHP 500.00 to JU*N D. 09190003302 on 12-13-2026 09:05 AM. Ref. No. 5012345678922.` }]),
       ['₱500 · JU*N D.\nLike last time? Groceries: ₱6,750 left of ₱8,000 until Dec 15. Choose its category in Kuwenta.'], 'and shows what is left if it is like last time');
-    eq(suggestFromHistory({ description: `Transfer from ${OWN} to 09190003302`, flow: 'Out', account: 'GCash' }, [tx('2026-12-02', `Transfer from ${OWN} to 09190003302`, 500, 'Out', 'Groceries')]).category, 'Groceries', 'the same suggestion as on the Categorize page');
 
     const book = makeBook();
     const send = (a) => withGoogle(book, () => doPost({ postData: { contents: body(asAlert(a)) } }).text);
@@ -365,7 +377,8 @@ export async function loggerTests({ ok, eq, section }) {
     try { withGoogle(makeBook(), () => { setup(); const first = props.KEY; setup(); tryIt(); said.push(first === props.KEY, doGet().text); }, { props }); } finally { console.log = log; }
     ok(/^[0-9a-f]{24}$/.test(props.KEY) && props.SHEET === 'made-up-id' && said[3] === true, 'setup makes a key once and keeps it', JSON.stringify(props));
     ok(said[0].includes('GCash, My Visa, BDO Card.') && said[0].includes('Asia/Manila') && !said.some((m) => String(m).includes(props.KEY)), 'it lists the accounts, and never prints the key', said[0]);
-    eq([said[2], said[4]], ['Test, not added. ₱150 · 7 Eleven\nAllowance: ₱4,150 left of ₱5,000 until Dec 15', 'The Kuwenta logger is on.'], 'tryIt shows an example');
+    eq(said[2], 'Test, not added. ₱150 · 7 Eleven\nAllowance: ₱4,150 left of ₱5,000 until Dec 15', 'tryIt shows an example');
+    eq([said[4], withGoogle(null, () => doGet().text)], ['The Kuwenta logger is on. It can reach your sheet.', 'The Kuwenta logger is on. But it cannot reach your sheet. No permission.'], 'the address tells whether it works, and nothing more');
   }
 
   section('importing a statement after the phone logged it');
