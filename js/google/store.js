@@ -286,7 +286,11 @@ export class GoogleStore {
   // instead of the date and peso formats of the rows below it.
   async writeBelow(tab, lastCol, values, rowFormats, firstRow = 2) {
     const res = await sheetsApi.batchGet(this.id, [`${q(tab)}!A${firstRow}:${lastCol}`]);
-    const start = firstRow + (res.valueRanges[0].values || []).length; // empty rows at the end are not returned
+    // Below the last row that holds something. A checkbox says FALSE in every row, used or not.
+    const rows = res.valueRanges[0].values || [];
+    let used = rows.length;
+    while (used && rows[used - 1].every((v) => v == null || v === '' || typeof v === 'boolean')) used--;
+    const start = firstRow + used;
     const end = start + values.length - 1;
     const props = (await this.fetchMeta()).sheets.find((s) => s.properties.title === tab)?.properties;
     if (!props) throw new Error(`The “${tab}” tab is missing from the sheet.`);

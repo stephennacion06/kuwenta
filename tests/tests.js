@@ -380,6 +380,16 @@ async function saving() {
     await s3.removeChecks(['C2']);
     eq(writes[1], ['clear', ["'Wallets'!A22:E22"]], 'removing a count empties only its row');
 
+    // Every row of the Rules tab has a checkbox, so each one comes back with FALSE in it.
+    writes.length = 0;
+    Object.assign(sheetsApi, {
+      batchGet: async () => ({ valueRanges: [{ values: [['MERALCO', 'contains', '', 'Out', 'Electricity', '', true], ['NETFLIX', 'contains', '', 'Out', 'Bills', '', false], ...Array(997).fill(['', '', '', '', '', '', false])] }] }),
+      meta: async () => ({ properties: { title: 'Test' }, sheets: [{ properties: { sheetId: 5, title: 'Rules', gridProperties: { rowCount: 1000, columnCount: 9 } } }] }),
+      batchUpdate: async () => { writes.push(['grow']); return {}; },
+    });
+    await s3.appendRules([{ text: 'ANGKAS', flow: 'Out', category: 'Groceries' }]);
+    eq([writes.length, writes[0][0], writes[0][1][0].slice(0, 5)], [1, "'Rules'!A4:I4", ['ANGKAS', 'contains', '', 'Out', 'Groceries']], 'a new rule goes right below the last one, also when that one is switched off');
+
     // A line recorded by hand can take its statement's date and time.
     writes.length = 0;
     Object.assign(sheetsApi, { batchGet: async () => ({ valueRanges: [{ values: [['Ta'], ['Tb']] }] }) });
