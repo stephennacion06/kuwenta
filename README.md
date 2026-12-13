@@ -27,6 +27,8 @@ There is no server: the page is static (GitHub Pages works) and talks only to Go
   and Kuwenta shows how much went unrecorded since the last count. An ATM withdrawal or a
   transfer to your own bank moves money between wallets instead of counting as spending;
   only the fee does.
+- **Payment logger** (optional, Android): logs a GCash or card payment when its alert arrives
+  on your phone, and tells you what is left in that budget. See [`logger/`](logger/README.md).
 - **Rules**: “description contains X → category Y”, checked top to bottom, first match
   wins (the same idea as Tiller's AutoCat for Google Sheets).
 - **Dashboard**: plan vs actual per category for any pay period, spending per period
@@ -116,8 +118,8 @@ Wallets tab to my sheet**. Your plan and your transactions stay as they are.
    that day first. Whatever is left can be recorded in one go, so the budget includes it.
 
 A balance is the last count plus what came in and minus what went out after it. If you type
-in a move or a payment and its statement arrives later, the same line is recognised and
-isn't counted twice. When a GCash history shows its closing balance, Kuwenta offers to save
+in a move or a payment, or your phone logged it, and its statement arrives later, the same line
+is recognised and isn't counted twice. When a GCash history shows its closing balance, Kuwenta offers to save
 that as a count too.
 
 ## Getting your statements
@@ -141,7 +143,9 @@ Kuwenta extracted, which is what a parser fix needs.
 - The page's Content-Security-Policy only allows connections to Google sign-in, the Sheets
   API and jsDelivr.
 - Data written to the sheet is stored as plain values (never as formulas), so text in a
-  statement cannot inject formulas.
+  statement or an alert cannot inject formulas.
+- The optional payment logger is a script in your own Google account. It can open only the sheet
+  it is attached to, does nothing without your secret key, and ignores one-time codes.
 - Anyone who can open the sheet can read your transactions and wallet balances. Share as
   Viewer, and only with people you trust.
 
@@ -159,7 +163,7 @@ Code map: `js/import/` statement parsers, `js/matcher.js` duplicates and payment
 `js/rules.js` rules and suggestions, `js/categories.js` categories, `js/budget.js` the budget
 math, `js/wallets.js` balances, counts and moves between wallets, `js/google/` sign-in, Sheets
 API and the tabs/formulas Kuwenta adds, `js/views/` the screens (`parts.js` holds the pieces
-several of them share).
+several of them share), `logger/` the script that logs payments from your phone.
 
 ## Limits
 

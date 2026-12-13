@@ -47,7 +47,7 @@ export class DemoStore {
     for (const u of updates) {
       const t = byId.get(u.id);
       if (!t) continue;
-      for (const f of ['category', 'note', 'matchId', 'by', 'date', 'time']) if (f in u) t[f] = u[f] ?? '';
+      for (const f of ['description', 'amount', 'category', 'note', 'matchId', 'by', 'date', 'time']) if (f in u) t[f] = u[f] ?? '';
     }
     this.write(state);
   }

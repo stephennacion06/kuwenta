@@ -312,11 +312,11 @@ export class GoogleStore {
     (res.valueRanges[0].values || []).forEach((r, i) => { if (text(r[0])) this.rowById.set(text(r[0]), i + 2); });
   }
 
-  // updates: [{ id, category?, note?, matchId?, by?, date? and time? (together) }]
+  // updates: [{ id, description?, amount?, category?, note?, matchId?, by?, date? and time? (together) }]
   async updateTransactions(updates) {
     if (!updates.length) return;
     await this.refreshRowIndex(); // rows may have moved if you sorted or edited the sheet
-    const COL = { category: 'F', note: 'G', matchId: 'I', by: 'L' };
+    const COL = { description: 'C', amount: 'D', category: 'F', note: 'G', matchId: 'I', by: 'L' };
     const data = [];
     const missing = [];
     for (const u of updates) {

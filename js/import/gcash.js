@@ -24,41 +24,75 @@ function headerColumns(line) {
   return cols.debit != null && cols.credit != null ? cols : null;
 }
 
+// Lines without a date belong to a description that takes several lines. GCash centres the date
+// and the amounts on it, so its first line sits above them; other layouts start it on the date's
+// own line. Two rows are further apart than the lines of one description, so whatever is between
+// them is split at the widest gap. `above` and `below` are { row, y }: no row for a header or a
+// balance, no y at the start and the end of the text.
+const REACH = 26;
+function shareOut(above, lines, below, skipped) {
+  const needs = ({ row }) => Boolean(row && !row.words.length);
+  let cut = lines.length; // how many lines go to the row above
+  if (above.y == null) cut -= needs(below) ? 1 : 0;
+  else if (below.y != null) {
+    const ys = [above.y, ...lines.map((l) => l.y), below.y];
+    const gaps = ys.slice(1).map((y, i) => ys[i] - y);
+    const widest = Math.max(...gaps);
+    // Evenly spaced (pasted text has no positions): leave no row without a description.
+    const misses = (n) => (needs(above) && !n ? 1 : 0) + (needs(below) && n === lines.length ? 1 : 0);
+    cut = gaps.map((_, i) => i).filter((i) => gaps[i] > widest - 1).reduce((best, i) => (misses(i) <= misses(best) ? i : best));
+  }
+  const keep = (row, part, near) => {
+    const words = row ? part.filter(near).map((l) => l.text) : [];
+    part.forEach((l) => { if (!words.includes(l.text) && /\d+\.\d{2}/.test(l.text)) skipped.push(l.text); });
+    return words;
+  };
+  const first = keep(above.row, lines.slice(0, cut), (l) => above.y - l.y < REACH);
+  const second = keep(below.row, lines.slice(cut), (l) => l.y - below.y < REACH);
+  above.row?.words.push(...first);
+  below.row?.words.unshift(...second);
+}
+
 export function parseGCash(doc) {
   const rows = [];
   const skipped = [];
   const meta = { startBalance: null, endBalance: null, totalDebit: null, totalCredit: null };
   let cols = null;
-  let last = null;
+  let above = { row: null, y: null };
+  let between = [];
+  const reach = (row, y) => {
+    const here = { row, y };
+    if (between.length) shareOut(above, between, here, skipped);
+    above = here;
+    between = [];
+  };
 
   for (const line of doc.lines) {
     const text = line.text.trim();
     if (!text) continue;
-    if (HEADER.test(text) && /\bcredit\b/i.test(text) && !parseDateAt(text)) { cols = headerColumns(line) || cols; last = null; continue; }
+    if (HEADER.test(text) && /\bcredit\b/i.test(text) && !parseDateAt(text)) { cols = headerColumns(line) || cols; reach(null, line.y); continue; }
     if (START_BAL.test(text) || END_BAL.test(text)) {
       const { amounts } = splitTail(text, { refs: false });
       if (amounts.length) {
         const a = amounts[amounts.length - 1];
         meta[START_BAL.test(text) ? 'startBalance' : 'endBalance'] = a.negative ? -a.value : a.value;
       }
-      last = null;
+      reach(null, line.y);
       continue;
     }
     const tot = TOTAL.exec(text);
     if (tot) {
       const { amounts } = splitTail(text, { refs: false });
       if (amounts.length) meta[tot[1].toLowerCase() === 'debit' ? 'totalDebit' : 'totalCredit'] = amounts[amounts.length - 1].value;
-      last = null;
+      reach(null, line.y);
       continue;
     }
 
     const d = parseDateAt(text);
     if (!d || d.y == null) {
-      // A description that wrapped onto the next line belongs to the row above it.
-      const close = last && line.y != null && last.y != null && last.y - line.y < 26;
-      if (close && !splitTail(text).amounts.length && !BOILER.test(text) && text.length < 90) {
-        last.row.description = cleanDesc(`${last.row.description} ${text}`);
-      } else if (/\d+\.\d{2}/.test(text) && !BOILER.test(text)) skipped.push(text);
+      if (BOILER.test(text)) continue;
+      if (!splitTail(text).amounts.length && text.length < 90) between.push({ text, y: line.y });
+      else if (/\d+\.\d{2}/.test(text)) skipped.push(text);
       continue;
     }
 
@@ -84,7 +118,7 @@ export function parseGCash(doc) {
     const row = {
       date: isoFromParts(d.y, d.m, d.d),
       time: d.time,
-      description: cleanDesc(desc),
+      words: cleanDesc(desc) ? [desc] : [],
       amount: round2(amount),
       flow: debit != null ? 'Out' : credit != null ? 'In' : null,
       balance,
@@ -92,8 +126,10 @@ export function parseGCash(doc) {
       raw: text,
     };
     rows.push(row);
-    last = { row, y: line.y };
+    reach(row, line.y);
   }
+  reach(null, null);
+  for (const r of rows) r.description = cleanDesc(r.words.join(' '));
 
   // Fill in direction from the running balance where the columns didn't tell us.
   const chronological = rows.length > 1 && momentOf(rows[0]) > momentOf(rows[rows.length - 1]) ? [...rows].reverse() : rows;

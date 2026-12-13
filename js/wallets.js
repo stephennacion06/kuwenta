@@ -13,6 +13,7 @@ export const HAND_SOURCE = 'Added by hand';
 export const MOVE_SOURCE = 'Moved by hand';
 export const SIDE_SOURCE = 'Other side of a transfer';
 export const FEE_SOURCE = 'Fee of a transfer';
+export const PHONE_SOURCE = 'Phone alert'; // logged by logger/logger.js, followed by the app that sent the alert
 
 export const isWallet = (account) => Boolean(account) && !/card/i.test(account.type || '');
 export const isCash = (account) => /^cash$/i.test(account?.type || '');
@@ -87,6 +88,7 @@ export function timeBetween(date, prev, check) {
 export const isMoveId = (id) => /^W/.test(id || '');
 export const isOtherSide = (t) => t.source === SIDE_SOURCE || t.source === FEE_SOURCE;
 export const isByHand = (t) => [HAND_SOURCE, MOVE_SOURCE, SIDE_SOURCE, FEE_SOURCE].includes(t.source);
+export const isFromPhone = (t) => (t.source || '').startsWith(PHONE_SOURCE);
 
 // The rows Kuwenta added for a transfer, given the transaction it belongs to.
 export const sidesOf = (t, transactions) => (isMoveId(t.matchId) && !isOtherSide(t)
@@ -179,15 +181,16 @@ export function guessArrived(amount) {
 }
 export const isUsualFee = (fee) => fee > 0 && fee <= MAX_FEE;
 
-// Statement lines you already recorded yourself: same wallet, direction and amount, within two
-// days. Gives each such line { rows, fee }: the rows it stands for, and the fee it shows that
-// you had not typed in. A move's rows on one wallet may be one line on its statement (amount
-// and fee together) or several, so both are tried. Each row stands for one line only.
+// Statement lines you already recorded yourself, or that your phone logged: same account,
+// direction and amount, within two days. Gives each such line { rows, fee }: the rows it stands
+// for, and the fee it shows that was not recorded. A move's rows on one wallet may be one line
+// on its statement (amount and fee together) or several, so both are tried. Each row stands for
+// one line only.
 export function matchByHand(lines, transactions) {
   const signed = (t) => (t.flow === 'In' ? t.amount : -t.amount);
   const groups = new Map();
   for (const t of transactions) {
-    if (!isByHand(t)) continue;
+    if (!isByHand(t) && !isFromPhone(t)) continue;
     const key = isMoveId(t.matchId) ? `${t.matchId}|${t.account}` : t.id;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(t);
@@ -199,11 +202,18 @@ export function matchByHand(lines, transactions) {
   const pairs = [];
   for (const line of lines) {
     for (const { rows, value, noFee } of options) {
-      if (rows[0].account !== line.account) continue;
+      const own = rows[0];
+      const days = Math.abs(daysBetween(own.date, line.date));
+      if (own.account !== line.account || days > 2) continue;
       const fee = round2(value - signed(line));
-      if (fee !== 0 && !(noFee && isUsualFee(fee))) continue;
-      const days = Math.abs(daysBetween(rows[0].date, line.date));
-      if (days <= 2) pairs.push({ line, rows, fee, rank: days + (fee ? 10 : 0) });
+      if (isFromPhone(own)) {
+        // Reference numbers decide when both have one of the same kind (a text message may carry
+        // a shorter one). An alert may leave the fee out; the time then shows it is the same.
+        const comparable = own.ref && line.ref && own.ref.length === line.ref.length;
+        const apart = own.time && line.time ? Math.abs(momentOf(own) - momentOf(line)) : null;
+        const same = comparable ? own.ref === line.ref && own.flow === line.flow : fee === 0 || (isUsualFee(fee) && apart != null && apart <= 5);
+        if (same) pairs.push({ line, rows, fee, rank: comparable ? -1 : (apart == null ? days : apart / 1440) + (fee ? 10 : 0) });
+      } else if (fee === 0 || (noFee && isUsualFee(fee))) pairs.push({ line, rows, fee, rank: days + (fee ? 10 : 0) });
     }
   }
   const used = new Set();
@@ -215,6 +225,12 @@ export function matchByHand(lines, transactions) {
   }
   return twins;
 }
+
+// What a statement line corrects on the row your phone logged for it.
+export const fixFromStatement = (own, line) => ({
+  ...(own.amount !== line.amount ? { amount: line.amount } : {}),
+  ...(/\bunknown (shop|sender)\b/.test(own.description) ? { description: line.description } : {}),
+});
 
 // The fee row for a move that was typed in without one, once its statement line shows it.
 export const missingFee = (move, fee, line, categories) => ({

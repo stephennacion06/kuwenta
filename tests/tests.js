@@ -13,9 +13,10 @@ import { sheetsApi } from '../js/google/sheets-api.js';
 import { serialFromISO, serialOf, timeFromSerial, momentOf, fmtWhen } from '../js/util.js';
 import {
   walletState, moneyOnHand, expectedAt, timeByHand, timeBetween, otherSideRows, moveRows, sidesOf, otherWallet,
-  suggestMove, asksForWallet, guessArrived, matchByHand, missingFee,
+  suggestMove, asksForWallet, guessArrived, matchByHand, missingFee, fixFromStatement,
 } from '../js/wallets.js';
 import { makeDemo } from '../js/demo/data.js';
+import { loggerTests } from './logger.js';
 
 const logEl = document.getElementById('log');
 let passed = 0, failed = 0;
@@ -253,6 +254,40 @@ section('pasted text');
   eq(down.meta.closing, { date: '2026-11-15', time: '17:20', amount: 21837.45 }, 'also when the newest line comes first');
 }
 
+section('GCash descriptions on two lines');
+{
+  // [height on the page, text]: GCash prints the date line halfway up a two-line description.
+  const HEAD = 'Date and Time Description Reference No. Debit Credit Balance';
+  const read = (rows) => parseDoc({ text: rows.map((r) => r[1]).join('\n'), lines: rows.map(([y, text]) => ({ y, text, items: null })) }, 'gcash');
+  const names = (r) => r.transactions.map((t) => t.description);
+  const r = read([
+    [700, HEAD], [684, 'STARTING BALANCE 5,000.00'],
+    [661, 'Transfer from 0917***4521 to'], [655, '2026-11-20 08:00 AM 5012345678901 100.00 4,900.00'], [649, '0918***2201'],
+    [626, 'Payment to CORNER BAKERY AND'], [620, '2026-11-20 09:00 AM 5012345678902 200.00 4,700.00'], [614, 'CAFE SUPPLIES'],
+    [585, '2026-11-20 10:00 AM Payment to MERALCO 5012345678903 300.00 4,400.00'],
+    [556, 'Sent GCash to GOTYME BANK with'], [550, '2026-11-20 11:00 AM 5012345678904 400.00 4,000.00'], [544, 'account ending in 1234'],
+    [60, 'Page 1 of 2'],
+    [-9300, 'Transfer from 0917***4521 to'], [-9306, '2026-11-20 01:00 PM 5012345678905 500.00 3,500.00'], [-9312, '0998***1100'],
+    [-9335, 'ENDING BALANCE 3,500.00'],
+  ]);
+  eq(names(r), [
+    'Transfer from 0917***4521 to 0918***2201', 'Payment to CORNER BAKERY AND CAFE SUPPLIES', 'Payment to MERALCO',
+    'Sent GCash to GOTYME BANK with account ending in 1234', 'Transfer from 0917***4521 to 0998***1100',
+  ], 'each line goes to its own payment, also after the header and on the next page');
+  eq([r.transactions.map((t) => t.flow), r.meta.reconciled, r.skipped], [Array(5).fill('Out'), true, []], 'amounts and balances are untouched');
+  eq(names(read([
+    [700, HEAD],
+    [667, 'Payment to A SHOP WITH A VERY'], [655, '2026-11-20 08:00 AM LONG NAME THAT NEEDS 5012345678901 100.00 4,900.00'], [643, 'THREE LINES'],
+    [620, '2026-11-20 09:00 AM Transfer from 0917***4521 to 5012345678902 200.00 4,700.00'], [609, '0918***2201'],
+    [590, '2026-11-20 10:00 AM Buy Load 5012345678903 50.00 4,650.00'],
+  ])), ['Payment to A SHOP WITH A VERY LONG NAME THAT NEEDS THREE LINES', 'Transfer from 0917***4521 to 0918***2201', 'Buy Load'], 'three lines, and a layout that starts on the date line');
+  const pasted = (lines) => names(parseText([`GCash Transaction History`, HEAD, ...lines].join('\n')));
+  eq(pasted(['Transfer from 0917***4521 to', '2026-11-20 08:00 AM 5012345678901 100.00 4,900.00', '0918***2201', 'Payment to CORNER BAKERY AND', '2026-11-20 09:00 AM 5012345678902 200.00 4,700.00', 'CAFE SUPPLIES']),
+    ['Transfer from 0917***4521 to 0918***2201', 'Payment to CORNER BAKERY AND CAFE SUPPLIES'], 'pasted text has no positions, and still no payment is left without a name');
+  eq(pasted(['2026-11-20 08:00 AM Transfer from 0917***4521 to 5012345678901 100.00 4,900.00', '0918***2201', '2026-11-20 09:00 AM Payment to MERALCO 5012345678902 200.00 4,700.00']),
+    ['Transfer from 0917***4521 to 0918***2201', 'Payment to MERALCO'], 'pasted text that wraps after the date line');
+}
+
 // ---------------------------------------------------------------- sample statements
 async function fixture(name, password) {
   const res = await fetch(`fixtures/${name}`);
@@ -395,8 +430,10 @@ async function saving() {
     Object.assign(sheetsApi, { batchGet: async () => ({ valueRanges: [{ values: [['Ta'], ['Tb']] }] }) });
     await s3.updateTransactions([{ id: 'Tb', date: '2026-12-14', time: '06:00' }, { id: 'Ta', category: 'Groceries' }]);
     eq(writes[0][1], [["'Transactions'!A3", serialFromISO('2026-12-14') + 0.25], ["'Transactions'!F2", 'Groceries']], 'updates only the cells that changed');
+    await s3.updateTransactions([{ id: 'Ta', ...fixFromStatement({ amount: 1000, description: 'Payment to unknown shop' }, { amount: 1010, description: 'Payment to SM' }) }]);
+    eq(writes[1][1], [["'Transactions'!C2", 'Payment to SM'], ["'Transactions'!D2", 1010]], 'a line logged by the phone can take its amount and its shop');
     await s3.removeTransactions(['Ta']);
-    eq(writes[1], ['clear', ["'Transactions'!A2:L2"]], 'removing a transaction empties its row but not the formulas beside it');
+    eq(writes[2], ['clear', ["'Transactions'!A2:L2"]], 'removing a transaction empties its row but not the formulas beside it');
   } finally {
     Object.assign(sheetsApi, real);
   }
@@ -553,6 +590,8 @@ samples()
   .catch((e) => ok(false, 'saving to the sheet', e.message))
   .then(() => upgrading())
   .catch((e) => ok(false, 'adding the Wallets tab', e.message))
+  .then(() => loggerTests({ ok, eq, section }))
+  .catch((e) => ok(false, 'payment logger', e.stack || e.message))
   .finally(() => {
     const s = document.getElementById('summary');
     s.textContent = `${passed} passed, ${failed} failed`;

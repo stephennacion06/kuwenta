@@ -6,7 +6,7 @@ import { looksLikeCSV } from '../import/csv.js';
 import { assignIds, matchCardPayments, bankOfAccount } from '../matcher.js';
 import { matchRule, ruleLabel } from '../rules.js';
 import { labelFor } from '../budget.js';
-import { isWallet, matchByHand, missingFee, asksForWallet } from '../wallets.js';
+import { isWallet, isFromPhone, matchByHand, missingFee, fixFromStatement, asksForWallet } from '../wallets.js';
 import { categorySelect } from './parts.js';
 
 const HINTS = [
@@ -119,10 +119,21 @@ export function renderImport(root, ctx) {
         rows.push({ t, status, include: status === 'new', file: f.name, warn: src.warning || (src.guessed ? 'Money in or out was guessed from the wording. Check the sign.' : '') });
       });
     }
-    // Lines you already typed in yourself (a move, a payment) are left out, not added twice.
+    // Lines you already typed in yourself, or that your phone logged, are left out, not added twice.
     const twins = matchByHand(rows.filter((r) => r.status === 'new').map((r) => r.t), data.transactions);
     for (const r of rows) if (twins.has(r.t)) Object.assign(r, { status: 'hand', include: false, twin: twins.get(r.t) });
     const fresh = rows.filter((r) => r.status === 'new');
+
+    // The other way around: what your phone logged that the statement for those days does not show.
+    const seen = new Set([...rows.map((r) => r.t.id), ...[...twins.values()].flatMap((x) => x.rows.map((t) => t.id))]);
+    const unseen = new Set();
+    for (const f of st.files) {
+      if (f.status !== 'ready' || !f.result.transactions.length) continue;
+      const at = f.result.transactions.map(momentOf).sort((a, b) => a - b);
+      for (const t of data.transactions) {
+        if (isFromPhone(t) && t.account === f.account && t.category !== 'Ignore' && !seen.has(t.id) && momentOf(t) >= at[0] && momentOf(t) <= at[at.length - 1]) unseen.add(t);
+      }
+    }
 
     // Rules first (they only fill blank categories).
     for (const r of fresh) {
@@ -145,16 +156,35 @@ export function renderImport(root, ctx) {
       const rowOf = new Map(fresh.map((r) => [r.t, r]));
       for (const p of pairs) for (const side of [p.payer, p.card]) { const r = rowOf.get(side); if (r) r.pair = p; }
     }
-    return { rows, pairs, copies, known: data.transactions.length };
+    return { rows, pairs, copies, unseen: [...unseen], known: data.transactions.length };
+  }
+
+  // What was already recorded takes the statement's date and time, so it falls on the right side
+  // of every count, and gets the fee you may not have known about.
+  function corrections(rv) {
+    const updates = [];
+    const fees = [];
+    for (const r of rv.rows) {
+      if (r.status !== 'hand' || r.include) continue;
+      const { rows, fee } = r.twin;
+      for (const t of rows) {
+        const fix = isFromPhone(t) ? fixFromStatement(t, r.t) : {};
+        if (t.date !== r.t.date || (r.t.time && t.time !== r.t.time)) Object.assign(fix, { date: r.t.date, time: r.t.time });
+        if (Object.keys(fix).length) updates.push({ id: t.id, ...fix });
+      }
+      if (fee && !isFromPhone(rows[0])) fees.push(missingFee(rows[0], fee, r.t, ctx.data.categories));
+    }
+    return { updates, fees };
   }
 
   async function doImport(button) {
     const rv = st.review;
     const included = new Set(rv.rows.filter((r) => r.include).map((r) => r.t));
     const counts = st.files.filter((f) => f.status === 'ready' && keepsClosing(f)).map(closingCount).filter(Boolean);
-    if (!included.size && !counts.length) { toast('Nothing is ticked to import.'); return; }
+    const { updates: existingUpdates, fees } = corrections(rv);
+    const recorded = existingUpdates.length + fees.length;
+    if (!included.size && !counts.length && !recorded) { toast('Nothing is ticked to import.'); return; }
     const isCopy = (t) => Boolean(t.orig);
-    const existingUpdates = [];
     for (const p of rv.pairs) {
       const sides = [p.payer, p.card];
       if (!sides.every((t) => isCopy(t) || included.has(t))) {
@@ -173,15 +203,6 @@ export function renderImport(root, ctx) {
       }
     }
     const toAdd = rv.rows.filter((r) => r.include).map((r) => r.t);
-    // What you recorded by hand takes the statement's date and time, so it falls on the right
-    // side of every count, and gets the fee you may not have known about.
-    const fees = [];
-    for (const r of rv.rows) {
-      if (r.status !== 'hand' || r.include) continue;
-      const { rows, fee } = r.twin;
-      for (const t of rows) if (t.date !== r.t.date || (r.t.time && t.time !== r.t.time)) existingUpdates.push({ id: t.id, date: r.t.date, time: r.t.time });
-      if (fee) fees.push(missingFee(rows[0], fee, r.t, ctx.data.categories));
-    }
     button.disabled = true;
     button.textContent = 'Adding…';
     try {
@@ -189,7 +210,8 @@ export function renderImport(root, ctx) {
       if (counts.length) await ctx.addChecks(counts);
       const auto = toAdd.filter((t) => t.category).length;
       const matched = rv.pairs.filter((p) => included.has(p.payer) || included.has(p.card)).length;
-      toast(`Added ${toAdd.length} transaction${toAdd.length === 1 ? '' : 's'}${auto ? `, ${auto} categorized automatically` : ''}${matched ? `, ${matched} card payment${matched === 1 ? '' : 's'} matched` : ''}${counts.length ? `. ${counts.map((c) => `${c.account} counted at ${money(c.amount)}`).join(', ')}` : ''}.`, 'good', 6000);
+      const updated = !toAdd.length && !counts.length && recorded;
+      toast(updated ? `Updated ${updated} recorded line${updated === 1 ? '' : 's'}.` : `Added ${toAdd.length} transaction${toAdd.length === 1 ? '' : 's'}${auto ? `, ${auto} categorized automatically` : ''}${matched ? `, ${matched} card payment${matched === 1 ? '' : 's'} matched` : ''}${counts.length ? `. ${counts.map((c) => `${c.account} counted at ${money(c.amount)}`).join(', ')}` : ''}.`, 'good', 6000);
       st.files = [];
       st.review = null;
       const todo = ctx.data.transactions.filter((t) => !t.category).length;
@@ -341,8 +363,10 @@ export function renderImport(root, ctx) {
     const importBtn = h('button', { class: 'btn primary', onclick: (e) => doImport(e.currentTarget) });
     const updateBtn = () => {
       const n = rv.rows.filter((r) => r.include).length;
-      importBtn.textContent = n || !balance ? `Add ${n} to ${ctx.mode === 'demo' ? 'demo' : 'sheet'}` : 'Save the balance';
-      importBtn.disabled = !n && !balance;
+      const { updates, fees } = corrections(rv);
+      const fixes = n || balance ? 0 : updates.length + fees.length;
+      importBtn.textContent = n || !(balance || fixes) ? `Add ${n} to ${ctx.mode === 'demo' ? 'demo' : 'sheet'}` : balance ? 'Save the balance' : `Update ${fixes} recorded line${fixes === 1 ? '' : 's'}`;
+      importBtn.disabled = !n && !balance && !fixes;
     };
     updateBtn();
     const settings = ctx.data.settings;
@@ -353,8 +377,10 @@ export function renderImport(root, ctx) {
       if (r.status === 'dup') tags.push(h('span', { class: 'tag' }, 'Duplicate'));
       if (r.status === 'hand') {
         const { rows: [own], fee } = r.twin;
-        tags.push(h('span', { class: 'tag accent', title: `${fmtDate(own.date)}: ${own.description}, ${money(own.amount)}. Tick this line only if it is something else.` }, 'You recorded this'));
-        if (fee) tags.push(h('span', { class: 'tag accent', title: 'The statement shows a fee you did not type in. It is added to your move.' }, `+ ${money(fee)} fee`));
+        const phone = isFromPhone(own);
+        tags.push(h('span', { class: 'tag accent', title: `${fmtDate(own.date)}: ${own.description}, ${money(own.amount)}. Tick this line only if it is something else.` }, phone ? 'Logged from your phone' : 'You recorded this'));
+        if (fee && phone) tags.push(h('span', { class: 'tag accent', title: `Your phone logged ${money(own.amount)}. It is corrected to the amount on the statement.` }, `Was ${money(own.amount)}`));
+        else if (fee) tags.push(h('span', { class: 'tag accent', title: 'The statement shows a fee you did not type in. It is added to your move.' }, `+ ${money(fee)} fee`));
       }
       if (r.pair) {
         const other = r.pair.payer === t ? r.pair.card : r.pair.payer;
@@ -377,12 +403,14 @@ export function renderImport(root, ctx) {
       h('div', { class: 'card-head' },
         h('div', null, h('h2', null, 'Review'),
           h('p', { class: 'muted small', style: { margin: 0 } },
-            `${counts.new} new`, counts.existing ? ` · ${counts.existing} already in your sheet` : '', counts.dup ? ` · ${counts.dup} duplicates` : '', counts.hand ? ` · ${counts.hand} you recorded by hand` : '',
+            `${counts.new} new`, counts.existing ? ` · ${counts.existing} already in your sheet` : '', counts.dup ? ` · ${counts.dup} duplicates` : '', counts.hand ? ` · ${counts.hand} already recorded` : '',
             rv.pairs.length ? ` · ${rv.pairs.length} card payment${rv.pairs.length === 1 ? '' : 's'} matched` : '')),
         h('div', { class: 'row' },
           counts.existing + counts.dup ? h('label', { class: 'check small' }, h('input', { type: 'checkbox', checked: st.hideOld, onchange: (e) => { st.hideOld = e.target.checked; draw(); } }), 'Hide lines already imported') : null,
           importBtn)),
       h('p', { class: 'muted small' }, 'Leave the category blank to sort it on the Categorize page next. Lines that match a rule, and card payments matched to the money that paid them, are filled in for you.'),
+      rv.unseen.length ? h('p', { class: 'small' }, h('span', { class: 'tag warn' }, `● ${rv.unseen.length} not on the statement`),
+        ` Your phone logged ${rv.unseen.slice(0, 5).map((t) => `${t.description} (${money(t.amount)}, ${fmtDate(t.date, { year: false })})`).join('; ')}${rv.unseen.length > 5 ? ' and more' : ''}. If a payment did not go through, set it to Ignore on the Transactions page.`) : null,
       h('div', { class: 'table-wrap' }, h('table', null,
         h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Date'), h('th', null, 'Account'), h('th', null, 'Description'), h('th', { class: 'num' }, 'Amount'), h('th', null, 'Status'), h('th', null, 'Category'))),
         h('tbody', null, body))));
